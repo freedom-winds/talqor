@@ -124,24 +124,37 @@ pub(super) fn lower_module_in_context_with_metadata<'ctx>(
     codegen_cfg: crate::CodegenRuntimeConfig,
     metadata: super::CodegenModuleMetadata<'_>,
 ) -> Result<Module<'ctx>, String> {
-    let mut low_mod = crate::mir::low::prepare_low_module_with_hazards(
-        mir,
-        metadata.call_abis,
-        None,
-        crate::mir::low::LowPrepareOptions {
-            sscc_elision_mode: metadata.effective_sscc_elision_mode(),
-            collect_all_witness_sites: codegen_cfg.sscc_site_profile
-                || codegen_cfg.sscc_hazard_shadow,
-            attach_bce_proofs: true,
-        },
-        crate::mir::low::LowPrepareHazardOptions {
-            sscc_unsafe_hazard: codegen_cfg.sscc_unsafe_hazard,
-            sscc_hazard_shadow: codegen_cfg.sscc_hazard_shadow,
-        },
-    )?;
+    let (mut low_mod, mut low_timings) =
+        crate::mir::low::prepare_low_module_with_hazards_and_timings(
+            mir,
+            metadata.call_abis,
+            None,
+            crate::mir::low::LowPrepareOptions {
+                sscc_elision_mode: metadata.effective_sscc_elision_mode(),
+                collect_all_witness_sites: codegen_cfg.sscc_site_profile
+                    || codegen_cfg.sscc_hazard_shadow,
+                attach_bce_proofs: true,
+            },
+            crate::mir::low::LowPrepareHazardOptions {
+                sscc_unsafe_hazard: codegen_cfg.sscc_unsafe_hazard,
+                sscc_hazard_shadow: codegen_cfg.sscc_hazard_shadow,
+            },
+            codegen_cfg.skip_low_verifier,
+        )?;
     if codegen_cfg.br_live_root_filter && !codegen_cfg.cycle_collector.is_sscc_family() {
-        let _ = crate::mir::low::apply_br_live_root_filter(&mut low_mod, metadata.call_abis)?;
+        let (_, br_us, br_verify_us) = crate::mir::low::apply_br_live_root_filter_with_options(
+            &mut low_mod,
+            metadata.call_abis,
+            codegen_cfg.skip_low_verifier,
+        )?;
+        low_timings.br_filter_us = low_timings.br_filter_us.saturating_add(br_us);
+        low_timings.low_verify_us = low_timings.low_verify_us.saturating_add(br_verify_us);
+        low_timings.total_us = low_timings
+            .total_us
+            .saturating_add(br_us)
+            .saturating_add(br_verify_us);
     }
+    crate::mir::low::record_codegen_low_prepare_timings(low_timings);
     if metadata.sscc_compile_stats.total() > 0 {
         low_mod.sscc_compile_stats = metadata.sscc_compile_stats;
     }
@@ -789,6 +802,7 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
             None,
         ),
         ("talqor_gc_collect", &[], Some(RtTy::I64)),
+        ("talqor_gc_collect_if_pending", &[], Some(RtTy::I64)),
         ("talqor_sscc_oracle_bind", &[RtTy::I64, RtTy::I64], None),
         ("talqor_sscc_oracle_snapshot", &[RtTy::I64], None),
         // Milestone 3A/3C runtime configuration, counters & SSCC hooks (ADR 0014)
@@ -813,6 +827,11 @@ pub(super) fn declare_standard_runtime_functions<'ctx>(
         ("talqor_runtime_counters_enable", &[RtTy::I64], None),
         ("talqor_runtime_counters_reset", &[], None),
         ("talqor_runtime_counters_print_json", &[], None),
+        (
+            "talqor_rt_configure_sscc_total_alloc_backstop",
+            &[RtTy::I64],
+            None,
+        ),
         ("talqor_rt_configure_sscc_hazard", &[RtTy::I64], None),
         ("talqor_rt_finalize", &[], None),
         (
@@ -3765,6 +3784,7 @@ mod tests {
             ("talqor_obj_load_weak", 3, true),
             ("talqor_obj_store_weak", 4, false),
             ("talqor_gc_collect", 0, true),
+            ("talqor_gc_collect_if_pending", 0, true),
         ];
 
         for &(name, arity, returns_i64) in expected_abi {
@@ -5490,6 +5510,7 @@ class WeakHolder {
                 br_live_root_filter: false,
                 sscc_hazard_shadow: false,
                 sscc_unsafe_hazard: None,
+                skip_low_verifier: false,
             },
         )
         .expect("lower 3C base SSCC llvm ir")
@@ -5525,6 +5546,7 @@ class WeakHolder {
                 br_live_root_filter: false,
                 sscc_hazard_shadow: false,
                 sscc_unsafe_hazard: None,
+                skip_low_verifier: false,
             },
         )
         .expect("lower 3C opt-in SSCC llvm ir")
@@ -5583,6 +5605,7 @@ class WeakHolder {
                 br_live_root_filter: false,
                 sscc_hazard_shadow: false,
                 sscc_unsafe_hazard: None,
+                skip_low_verifier: false,
             },
         )
         .expect("lower 7B site-profile llvm ir")

@@ -23,11 +23,16 @@ use crate::mir::{
 #[path = "low_prepare.rs"]
 pub mod low_prepare;
 pub use low_prepare::{
-    apply_br_live_root_filter, capture_returned_source_locals, compute_ptr_offset_origins,
-    fold_heap_ptr_offset_stores, inline_slice_may_close_cycle, materialize_exit_arc_cleanup,
-    normalize_mir_cfg_for_low, prepare_low_module, prepare_low_module_with_br_filter,
-    prepare_low_module_with_hazards, rebuild_low_effect_chain, LowModule, LowPrepareHazardOptions,
-    LowPrepareOptions, LowStackSlot, LowWitnessSiteDesc,
+    apply_br_live_root_filter, apply_br_live_root_filter_with_options,
+    capture_returned_source_locals, compute_ptr_offset_origins, fold_heap_ptr_offset_stores,
+    inline_slice_may_close_cycle, materialize_exit_arc_cleanup, normalize_mir_cfg_for_low,
+    prepare_low_module, prepare_low_module_with_br_filter, prepare_low_module_with_hazards,
+    prepare_low_module_with_hazards_and_timings, rebuild_low_effect_chain,
+    record_codegen_low_prepare_timings, record_frontend_timings,
+    record_verify_persistent_ir_timings, reset_last_compile_timings,
+    snapshot_last_compile_timings, CompileStageTimingsSnapshot, LowModule,
+    LowPrepareHazardOptions, LowPrepareOptions, LowPrepareTimings, LowStackSlot,
+    LowWitnessSiteDesc,
 };
 
 pub type LowValueId = u32;
@@ -811,6 +816,17 @@ impl LowFunction {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// Assign dense `LowProofId`s and append `proofs` without invoking `LowVerifier`.
+    /// ONLY used under the opt-in Experiment B `--no-low-verifier` compile-time ablation;
+    /// production compilation always calls `attach_verified_proofs*`.
+    pub fn attach_proofs_unchecked(&mut self, proofs: Vec<LowProof>) {
+        self.proofs.reserve(proofs.len());
+        for mut proof in proofs {
+            proof.id = self.proofs.len() as LowProofId;
+            self.proofs.push(proof);
+        }
     }
 
     pub fn verify(&self) -> Result<(), String> {
@@ -8273,6 +8289,7 @@ fn low_op_may_mutate_length(op: &LowOp) -> bool {
             | "talqor_arc_retain"
             | "talqor_arc_release"
             | "talqor_gc_collect"
+            | "talqor_gc_collect_if_pending"
             | "talqor_sscc_oracle_bind"
             | "talqor_sscc_oracle_snapshot" => false,
             other => !matches!(

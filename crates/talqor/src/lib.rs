@@ -12,7 +12,9 @@ pub mod runtime;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub use mir::low::low_prepare::SsccElisionMode;
+pub use mir::low::low_prepare::{
+    snapshot_last_compile_timings, CompileStageTimingsSnapshot, LowPrepareTimings, SsccElisionMode,
+};
 pub use mir::lean_export::{export_production_coreir_lean, export_production_coreir_lean_for_function};
 pub use mir::opt::{
     FunctionStats, MirDumpConfig, MirStatsMode, ModuleDiagnostics, OptLevel, OptimizationReport,
@@ -361,6 +363,7 @@ pub struct RuntimeConfigOptions {
     pub sscc_minor_backoff: bool,
     pub gc_budget_objects: u64,
     pub gc_budget_bytes: u64,
+    pub sscc_total_alloc_backstop_bytes: u64,
     pub sscc_cascade: SsccCascadeMode,
     /// Opt-in Joisha ISMM 2007 §3.4 conservative live-root filter (`--br-live-root-filter`).
     pub br_live_root_filter: bool,
@@ -384,6 +387,7 @@ impl Default for RuntimeConfigOptions {
             sscc_minor_backoff: false,
             gc_budget_objects: 0,
             gc_budget_bytes: 0,
+            sscc_total_alloc_backstop_bytes: 0,
             sscc_cascade: SsccCascadeMode::DirtySeed,
             br_live_root_filter: false,
             sscc_unsafe_hazard: None,
@@ -464,6 +468,14 @@ impl RuntimeConfigOptions {
         }
     }
 
+    pub const fn sscc_total_alloc_backstop_bytes_abi_i64(self) -> i64 {
+        if self.sscc_total_alloc_backstop_bytes > i64::MAX as u64 {
+            i64::MAX
+        } else {
+            self.sscc_total_alloc_backstop_bytes as i64
+        }
+    }
+
     pub const fn sscc_cascade_abi_i64(self) -> i64 {
         self.sscc_cascade.as_abi_i64()
     }
@@ -502,6 +514,8 @@ pub struct CodegenRuntimeConfig {
     pub sscc_hazard_shadow: bool,
     /// Opt-in Phase Fix-5A Experiment 4 deliberately unsafe hazard mode (`--sscc-unsafe-hazard`).
     pub sscc_unsafe_hazard: Option<SsccUnsafeHazard>,
+    /// Opt-in Experiment B compile-overhead ablation (`--no-low-verifier`, default `false`).
+    pub skip_low_verifier: bool,
 }
 
 impl Default for CodegenRuntimeConfig {
@@ -517,6 +531,7 @@ impl Default for CodegenRuntimeConfig {
             br_live_root_filter: false,
             sscc_hazard_shadow: false,
             sscc_unsafe_hazard: None,
+            skip_low_verifier: false,
         }
     }
 }
@@ -594,6 +609,7 @@ impl CompilationOptions {
             br_live_root_filter: self.runtime.br_live_root_filter,
             sscc_hazard_shadow: self.sscc_hazard_shadow,
             sscc_unsafe_hazard: self.runtime.sscc_unsafe_hazard,
+            skip_low_verifier: self.optimize.skip_low_verifier,
         }
     }
 }
@@ -935,6 +951,9 @@ impl Drop for RuntimeConfigResetGuard {
             defaults.gc_budget_bytes_abi_i64(),
             defaults.sscc_cascade_abi_i64(),
         );
+        runtime::talqor_rt_configure_sscc_total_alloc_backstop(
+            defaults.sscc_total_alloc_backstop_bytes_abi_i64(),
+        );
         runtime::talqor_rt_configure_sscc_hazard(defaults.sscc_unsafe_hazard_abi_i64());
         runtime::talqor_sscc_register_witness_sites(0, 0);
         runtime::talqor_sscc_register_site_profile(0, 0);
@@ -993,6 +1012,9 @@ fn run_source_with_path_and_context(
         runtime_cfg.gc_budget_objects_abi_i64(),
         runtime_cfg.gc_budget_bytes_abi_i64(),
         runtime_cfg.sscc_cascade_abi_i64(),
+    );
+    runtime::talqor_rt_configure_sscc_total_alloc_backstop(
+        runtime_cfg.sscc_total_alloc_backstop_bytes_abi_i64(),
     );
     runtime::talqor_rt_configure_sscc_hazard(runtime_cfg.sscc_unsafe_hazard_abi_i64());
     runtime::sscc_ext_apply_env_overrides();
@@ -1201,6 +1223,8 @@ fn lower_source_to_mir(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "<input>".to_string());
 
+    mir::low::reset_last_compile_timings();
+    let parse_hir_start = Instant::now();
     let (program, parse_diag) = parser::parse(source);
     if parse_diag.has_errors() {
         return Err(parse_diag.format(source, &file_name));
@@ -1209,6 +1233,7 @@ fn lower_source_to_mir(
     let hir_module = hir::HirLowering::new_with_module_resolution_context(module_context)
         .lower(&program)
         .map_err(|diag| diag.format(source, &file_name))?;
+    let parse_hir_time = parse_hir_start.elapsed();
 
     let mir_build_start = Instant::now();
     let mut mir_module = mir::MirBuilder::lower_module(&hir_module);
@@ -1230,6 +1255,11 @@ fn lower_source_to_mir(
         optimize_options.stats_mode = required_stats_mode;
     }
     let optimization = mir::opt::optimize_module(&mut mir_module, optimize_options)?;
+    mir::low::record_frontend_timings(
+        parse_hir_time.as_micros().min(u64::MAX as u128) as u64,
+        mir_build_time.as_micros().min(u64::MAX as u128) as u64,
+        optimization.total_time.as_micros().min(u64::MAX as u128) as u64,
+    );
     let low_codegen = if options.mir_stats == MirStatsOutput::None {
         None
     } else {

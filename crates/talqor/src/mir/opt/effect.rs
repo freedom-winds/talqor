@@ -153,6 +153,7 @@ pub fn classify_runtime_call(func: &str) -> RuntimeEffect {
         | "talqor_obj_store_weak"
         | "talqor_intrinsic_obj_store_any"
         | "talqor_gc_collect"
+        | "talqor_gc_collect_if_pending"
         | "talqor_sscc_oracle_bind"
         | "talqor_sscc_oracle_snapshot" => RuntimeEffect::Impure,
 

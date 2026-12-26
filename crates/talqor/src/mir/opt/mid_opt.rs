@@ -890,6 +890,7 @@ pub(crate) fn is_release_or_gc(
             "talqor_arc_retain"
             | "talqor_arc_release"
             | "talqor_gc_collect"
+            | "talqor_gc_collect_if_pending"
             | "talqor_sscc_oracle_bind"
             | "talqor_sscc_oracle_snapshot"
             | "talqor_weak_downgrade"
@@ -965,6 +966,7 @@ pub(crate) fn is_length_mutator(
             | "talqor_arc_retain"
             | "talqor_arc_release"
             | "talqor_gc_collect"
+            | "talqor_gc_collect_if_pending"
             | "talqor_sscc_oracle_bind"
             | "talqor_sscc_oracle_snapshot" => false,
             name => !matches!(

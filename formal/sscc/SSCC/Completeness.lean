@@ -13965,4 +13965,1896 @@ theorem theorem_scan_domain_two_cycle_separation_n3 :
 
 end StageFix5AScanLowerBound
 
+
+/-! ## 5.14 Stage Fix-7B — Total-Allocation Byte Backstop (`--sscc-total-alloc-backstop=<B_bytes>`),
+    Request-Boundary Polling (`gcCollectIfPending`), Weakened Liveness (`FairF2_total_alloc`),
+    Pure Acyclic Service-Stream Separation, & Quiescent Zero-Allocation Boundary (Closing M3 & Q3) -/
+
+section StageFix7BTotalAllocBackstop
+
+/-! ### 5.14.1 Concrete Runtime Byte-Backstop Clock & Request-Boundary `gcCollectIfPending` -/
+
+/-- Concrete runtime state of the `--sscc-total-alloc-backstop=<B_bytes>` byte accumulator paired
+    with the thread-local Rule A1 `DeferGate` (`GC_DEFER_DEPTH + ARC_RELEASE_DEPTH + IN_GC + PENDING_GC_KIND`). -/
+structure TotalAllocBackstopClock where
+  /-- Cumulative heap bytes allocated since the last `MajorGC` (or since `W` became empty),
+      counting BOTH cycle-capable (`MayCycle = true`) AND acyclic/primitive (`MayCycle = false`,
+      e.g., `String`, `Vector`, `Tensor`, acyclic `class`, boxed `struct`) allocations. -/
+  totalAllocBytes : Nat
+  /-- Backstop byte threshold `B_bytes ≥ 1` configured by `--sscc-total-alloc-backstop=<B_bytes>`. -/
+  thresholdBytes : Nat
+  /-- Thread-local Axiom A1 deferred GC gate. -/
+  gate : DeferGate
+  deriving DecidableEq, Repr
+
+/-- Fresh reset clock at threshold `B_bytes` and initial `DeferGate`. -/
+def TotalAllocBackstopClock.init (B_bytes : Nat)
+    (g : DeferGate := ⟨0, 0, false, .none⟩) : TotalAllocBackstopClock :=
+  ⟨0, B_bytes, g⟩
+
+/-- Single heap allocation hook (`allocBytes` bytes, whether `MayCycle = true` or `MayCycle = false`):
+    - If `W(σ) = ∅` (`wNonEmpty = false`), resets `totalAllocBytes := 0` and requests no collection;
+    - If `W(σ) ≠ ∅` (`wNonEmpty = true`), adds `allocBytes` to `totalAllocBytes`; when
+      `thresholdBytes ≥ 1 ∧ totalAllocBytes' ≥ thresholdBytes`, requests `PendingGcKind.major`
+      through `DeferGate.requestGc` (executing immediately and resetting `totalAllocBytes := 0` if
+      `gate.canFlush = true`, or latching `.major` in `gate.pending` if nested/deferred). -/
+def TotalAllocBackstopClock.stepAlloc (c : TotalAllocBackstopClock)
+    (wNonEmpty : Bool) (allocBytes : Nat) : TotalAllocBackstopClock × PendingGcKind :=
+  if !wNonEmpty then
+    ({ c with totalAllocBytes := 0 }, .none)
+  else
+    let bytes' := c.totalAllocBytes + allocBytes
+    if c.thresholdBytes ≥ 1 ∧ bytes' ≥ c.thresholdBytes then
+      let (g', flushed) := c.gate.requestGc .major
+      if flushed == .major then
+        ({ c with totalAllocBytes := 0, gate := g' }, .major)
+      else
+        ({ c with totalAllocBytes := bytes', gate := g' }, flushed)
+    else
+      ({ c with totalAllocBytes := bytes' }, .none)
+
+/-- Post-`MajorGC` reset: zeros `totalAllocBytes` and clears any pending GC request. -/
+def TotalAllocBackstopClock.onMajorComplete (c : TotalAllocBackstopClock) :
+    TotalAllocBackstopClock :=
+  { c with totalAllocBytes := 0, gate := { c.gate with pending := .none } }
+
+/-- Witness-empty reset (`W(σ) = ∅`): zeros `totalAllocBytes`. -/
+def TotalAllocBackstopClock.onWitnessesEmptied (c : TotalAllocBackstopClock) :
+    TotalAllocBackstopClock :=
+  { c with totalAllocBytes := 0 }
+
+/-- Explicit request-boundary safe-point polling (`gcCollectIfPending`):
+    - When `gate.canFlush = true` (in particular `gcDeferDepth = 0`, `arcReleaseDepth = 0`, `inGc = false`):
+      immediately drains `gate.pending` to `.none`; executes `.major` (resetting `totalAllocBytes := 0`)
+      or `.minor` (preserving `totalAllocBytes` while `W ≠ ∅`) whenever `wNonEmpty = true`, or returns
+      `.none` (resetting `totalAllocBytes := 0`) when `wNonEmpty = false` or `pending = .none`;
+    - When `gate.canFlush = false` (nested inside a macro-step/release/GC): strictly defers without
+      flushing or losing `gate.pending`. -/
+def TotalAllocBackstopClock.gcCollectIfPending (c : TotalAllocBackstopClock)
+    (wNonEmpty : Bool) : TotalAllocBackstopClock × PendingGcKind :=
+  if c.gate.canFlush then
+    let k := c.gate.pending
+    let g' := { c.gate with pending := .none }
+    if !wNonEmpty then
+      ({ c with totalAllocBytes := 0, gate := g' }, .none)
+    else if k == .major then
+      ({ c with totalAllocBytes := 0, gate := g' }, .major)
+    else
+      ({ c with gate := g' }, k)
+  else
+    (c, .none)
+
+/-- When `W(σ) = ∅`, `stepAlloc` resets `totalAllocBytes := 0` and requests no collection. -/
+theorem totalAllocClock_stepAlloc_resets_when_W_empty (c : TotalAllocBackstopClock)
+    (allocBytes : Nat) :
+    (c.stepAlloc false allocBytes).1.totalAllocBytes = 0 ∧
+    (c.stepAlloc false allocBytes).2 = .none := by
+  simp [TotalAllocBackstopClock.stepAlloc]
+
+/-- When `W(σ) ≠ ∅` and `totalAllocBytes + allocBytes ≥ thresholdBytes` (`thresholdBytes ≥ 1`),
+    `stepAlloc` either immediately flushes `.major` (resetting `totalAllocBytes := 0`) when
+    `gate.canFlush = true`, or latches `pending = .major` (dominating any prior `.minor`) when
+    `gate.canFlush = false`. -/
+theorem totalAllocClock_crosses_threshold_latches_or_flushes (c : TotalAllocBackstopClock)
+    (allocBytes : Nat) (hB : c.thresholdBytes ≥ 1)
+    (hcross : c.totalAllocBytes + allocBytes ≥ c.thresholdBytes) :
+    let res := c.stepAlloc true allocBytes
+    (c.gate.canFlush = true →
+      res.2 = .major ∧ res.1.totalAllocBytes = 0 ∧ res.1.gate.pending = .none) ∧
+    (c.gate.canFlush = false →
+      res.2 = .none ∧ res.1.totalAllocBytes = c.totalAllocBytes + allocBytes ∧
+      res.1.gate.pending = .major) := by
+  dsimp only [TotalAllocBackstopClock.stepAlloc]
+  simp only [Bool.not_true, Bool.false_eq_true, ite_false, hB, hcross, and_self, ite_true]
+  unfold DeferGate.requestGc
+  have hdom : c.gate.pending.merge .major = .major := (deferGate_major_dominates c.gate.pending).2
+  constructor
+  · intro hcf
+    simp [hcf, hdom]
+  · intro hcf
+    simp [hcf, hdom]
+
+/-- Request-boundary safe-point polling `gcCollectIfPending` flushes any latched `.major` or `.minor`
+    immediately when `gcDeferDepth = 0`, `arcReleaseDepth = 0`, `inGc = false` (and respects deferral
+    whenever `gcDeferDepth > 0 ∨ arcReleaseDepth > 0 ∨ inGc = true`). -/
+theorem totalAllocClock_gcCollectIfPending_spec (c : TotalAllocBackstopClock) :
+    (c.gate.gcDeferDepth = 0 → c.gate.arcReleaseDepth = 0 → c.gate.inGc = false →
+      (c.gate.pending = .major →
+        (c.gcCollectIfPending true).2 = .major ∧
+        (c.gcCollectIfPending true).1.totalAllocBytes = 0 ∧
+        (c.gcCollectIfPending true).1.gate.pending = .none) ∧
+      (c.gate.pending = .minor →
+        (c.gcCollectIfPending true).2 = .minor ∧
+        (c.gcCollectIfPending true).1.totalAllocBytes = c.totalAllocBytes ∧
+        (c.gcCollectIfPending true).1.gate.pending = .none) ∧
+      (c.gate.pending = .none →
+        (c.gcCollectIfPending true).2 = .none ∧
+        (c.gcCollectIfPending true).1.totalAllocBytes = c.totalAllocBytes ∧
+        (c.gcCollectIfPending true).1.gate.pending = .none) ∧
+      ((c.gcCollectIfPending false).2 = .none ∧
+       (c.gcCollectIfPending false).1.totalAllocBytes = 0 ∧
+       (c.gcCollectIfPending false).1.gate.pending = .none)) ∧
+    ((c.gate.gcDeferDepth > 0 ∨ c.gate.arcReleaseDepth > 0 ∨ c.gate.inGc = true) →
+      ∀ wNonEmpty,
+        (c.gcCollectIfPending wNonEmpty).1 = c ∧
+        (c.gcCollectIfPending wNonEmpty).2 = .none) := by
+  constructor
+  · intro h1 h2 h3
+    have hcf : c.gate.canFlush = true := by simp [DeferGate.canFlush, h1, h2, h3]
+    refine ⟨fun hp => by simp [TotalAllocBackstopClock.gcCollectIfPending, hcf, hp],
+            fun hp => by simp [TotalAllocBackstopClock.gcCollectIfPending, hcf, hp],
+            fun hp => by simp [TotalAllocBackstopClock.gcCollectIfPending, hcf, hp],
+            by simp [TotalAllocBackstopClock.gcCollectIfPending, hcf]⟩
+  · intro hblk wNonEmpty
+    have hcf : c.gate.canFlush = false := by
+      unfold DeferGate.canFlush
+      rcases hblk with h1 | h2 | h3
+      · have hne : (c.gate.gcDeferDepth == 0) = false := by
+          cases hd : c.gate.gcDeferDepth with | zero => omega | succ _ => rfl
+        simp [hne]
+      · have hne : (c.gate.arcReleaseDepth == 0) = false := by
+          cases hd : c.gate.arcReleaseDepth with | zero => omega | succ _ => rfl
+        simp [hne]
+      · simp [h3]
+    simp [TotalAllocBackstopClock.gcCollectIfPending, hcf]
+
+/-- Concrete replay: nested acyclic allocation (`gcDeferDepth = 1`) crosses `B_bytes = 128`,
+    latches `.major` without mid-macro GC, exits deferral to `gcDeferDepth = 0`, and request-boundary
+    `gcCollectIfPending` flushes `.major` immediately and resets `totalAllocBytes := 0`. -/
+theorem totalAllocClock_deferred_then_request_boundary_poll :
+    let c0 := TotalAllocBackstopClock.init 128 ⟨1, 0, false, .none⟩
+    let (c1, fl1) := c0.stepAlloc true 64
+    let (c2, fl2) := c1.stepAlloc true 64
+    let c2_depth0 : TotalAllocBackstopClock := { c2 with gate := { c2.gate with gcDeferDepth := 0 } }
+    let (c3, fl3) := c2_depth0.gcCollectIfPending true
+    fl1 = .none ∧ c1.totalAllocBytes = 64 ∧ c1.gate.pending = .none ∧
+    fl2 = .none ∧ c2.totalAllocBytes = 128 ∧ c2.gate.pending = .major ∧
+    fl3 = .major ∧ c3.totalAllocBytes = 0 ∧ c3.gate.pending = .none := by
+  decide
+
+/-! ### 5.14.2 Operational Trace Model (`TotalAllocBackstopTrace`), `FairF2_total_alloc`,
+    & Quantitative Byte-Delay + Bounded Deferral Liveness (`theorem_30_total_alloc_backstop_liveness`) -/
+
+/-- Helper: whenever `WF TG σ` and `U(σ) = ∅`, Tier-3 verification `verifyFullRescanGammaCount TG σ = 0`. -/
+theorem verifyFullRescanGammaCount_eq_zero_of_U_empty {TG : TypeGraph} {σ : SafeState}
+    (hwf : WF TG σ) (hU : ∀ o, ¬ SafeState.Unreachable TG σ o) :
+    verifyFullRescanGammaCount TG σ = 0 := by
+  unfold verifyFullRescanGammaCount
+  dsimp only
+  let M := markGrayM TG σ σ.witnesses
+  letI dM : DecidablePred M := decPred M
+  let Gamma := whiteGamma TG σ M
+  letI dG : DecidablePred Gamma := decPred Gamma
+  exact cardIn_eq_zero_iff.mpr fun w _ hgw =>
+    hU w ⟨hwf.isCycObj_isArc (markGrayM_subset_cyc hgw.1),
+      fun hreach => reach_disjoint_gamma hwf hreach hgw⟩
+
+/-- Helper: whenever `WF TG σ` and `W(σ) = ∅` (`sNew = [] ∧ sOld = []`), `U(σ) = ∅`. -/
+theorem unreachable_empty_of_witnesses_empty {TG : TypeGraph} {σ : SafeState}
+    (hwf : WF TG σ) (hsNew : σ.sNew = []) (hsOld : σ.sOld = []) :
+    ∀ o, ¬ SafeState.Unreachable TG σ o := by
+  intro o hUo
+  obtain ⟨_, hW⟩ := sourceSCC_of_unreachAncestors_is_sourceSCC_of_U hwf hUo
+  rcases hW with hn | ho'
+  · exact hn hsNew
+  · exact ho' hsOld
+
+/-- Helper: across ALL 3 Major GC modes (`fullDrain`, `dirtySeedWide`, `dirtySeedNarrow f`) and
+    ANY admissible `SurvivorOperator U`, `runMajorMode TG U mode σ` achieves
+    `verifyFullRescanGammaCount = 0`. -/
+theorem runMajorMode_verify_full_rescan_zero {TG : TypeGraph}
+    (U : SurvivorOperator TG) (mode : DfsFvsMajorMode) {σ : SafeState} (hwf : WF TG σ) :
+    verifyFullRescanGammaCount TG (runMajorMode TG U mode σ) = 0 :=
+  verifyFullRescanGammaCount_eq_zero_of_U_empty
+    (runMajorMode_reclaims_all U mode hwf).1
+    (runMajorMode_reclaims_all U mode hwf).2.1
+
+/-- Helper: least offset in `Nat` satisfying a predicate `P`. -/
+private theorem exists_least_offset (P : Nat → Prop) (h : ∃ n, P n) :
+    ∃ d, P d ∧ ∀ j < d, ¬ P j := by
+  obtain ⟨n, hn⟩ := h
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    by_cases hprev : ∃ j < n, P j
+    · obtain ⟨j, hjn, hpj⟩ := hprev
+      exact ih j hjn hpj
+    · exact ⟨n, hn, fun j hjn hpj => hprev ⟨j, hjn, hpj⟩⟩
+
+/-- Helper: if `o ∈ U(state t0)` stays live continuously through `[t0, t]` and becomes strongly
+    reachable at `t`, then there is a first ancestor `WeakUpgrade` step yielding `WeakResurrected`
+    at some `t2 ∈ [t0, t]`. -/
+private theorem exists_first_weak_resurrection_of_live_prefix {TG : TypeGraph}
+    (state : Nat → SafeState) {t0 t : Nat} {o : ObjId}
+    (hU0 : SafeState.Unreachable TG (state t0) o)
+    (ho_arc : ∀ j ≥ t0, o ∈ (state j).liveIds → (state j).isArc o = true)
+    (hreentry : ∀ j o', SafeState.Unreachable TG (state j) o' →
+      SafeState.Reach_heap TG (state (j + 1)) o' →
+      WeakUpgradeAncestorStep TG (state j) (state (j + 1)) o')
+    (ht : t ≥ t0)
+    (hlive : ∀ j, t0 ≤ j → j ≤ t → o ∈ (state j).liveIds)
+    (hreach : SafeState.Reach_heap TG (state t) o) :
+    ∃ t2, t0 ≤ t2 ∧ t2 ≤ t ∧ WeakResurrected TG state t0 t2 o := by
+  have haux : ∀ d,
+      (∀ j, t0 ≤ j → j ≤ t0 + d → o ∈ (state j).liveIds) →
+      SafeState.Reach_heap TG (state (t0 + d)) o →
+      ∃ t2, t0 ≤ t2 ∧ t2 ≤ t0 + d ∧ WeakResurrected TG state t0 t2 o := by
+    intro d
+    induction d with
+    | zero => intro _ hr0; exact absurd (by simpa using hr0) hU0.2
+    | succ d ih =>
+      intro hlv hr_succ
+      by_cases hr_d : SafeState.Reach_heap TG (state (t0 + d)) o
+      · obtain ⟨t2, h1, h2, hw⟩ := ih (fun j hj1 hj2 => hlv j hj1 (by omega)) hr_d
+        exact ⟨t2, h1, by omega, hw⟩
+      · have hUd : SafeState.Unreachable TG (state (t0 + d)) o :=
+          ⟨ho_arc (t0 + d) (by omega) (hlv (t0 + d) (by omega) (by omega)), hr_d⟩
+        have hr_next : SafeState.Reach_heap TG (state (t0 + d + 1)) o := by
+          simpa [Nat.add_assoc] using hr_succ
+        have hstep := hreentry (t0 + d) o hUd hr_next
+        exact ⟨t0 + d + 1, by omega, by omega,
+          ⟨hU0, t0 + d, by omega, Nat.le_refl _, hstep, hr_next⟩⟩
+  have heq : t0 + (t - t0) = t := by omega
+  have ⟨t2, h1, h2, hw⟩ := haux (t - t0) (fun j hj1 hj2 => hlive j hj1 (by omega)) (by rwa [heq])
+  exact ⟨t2, h1, by omega, hw⟩
+
+/-- **Operational Total-Allocation Byte-Backstop Trace (`TotalAllocBackstopTrace`)**:
+    Models Talqor's runtime safe-point execution under `--sscc-total-alloc-backstop=<B_bytes>`
+    (`B_bytes ≥ 1`) with:
+    - Concrete `ValidProgramStep` transitions (`runMajorMode TG U mode` covering full-drain AND
+      2-tier wide/narrow dirty-seed CSR under ANY admissible `SurvivorOperator U`, `minorGC TG U`,
+      and `ValidProgramStepNonGC` mutator steps — discharging weak-resurrection closure and `MajorGC`
+      completeness with ZERO axiomatic trace assumptions);
+    - Runtime byte accumulator `totalAllocBytes : Nat → Nat` incremented by every heap allocation
+      (both `MayCycle = true` cycle-capable AND `MayCycle = false` acyclic/primitive `String`/
+      `Vector`/`Tensor`/acyclic `class`/boxed `struct`, allocating `allocBytes t ≥ 1` bytes) while
+      `W(σ) ≠ ∅`, resetting to `0` on `MajorGC` or when `W(σ) = ∅`;
+    - Rule A1 `DeferGate` latching of `PendingGcKind.major` upon crossing `B_bytes`, bounded
+      deferral flushing within `maxDeferSteps` steps, and explicit request-boundary safe-point
+      polling `gcCollectIfPending` (`isPollIfPending`). -/
+structure TotalAllocBackstopTrace (TG : TypeGraph) where
+  state : Nat → SafeState
+  wf : ∀ t, WF TG (state t)
+  /-- Byte-backstop threshold `B_bytes ≥ 1` (`--sscc-total-alloc-backstop=<B_bytes>`). -/
+  B_bytes : Nat
+  B_bytes_pos : B_bytes ≥ 1
+  /-- Bounded `DeferGate` deferral window (maximum steps from latching `.major` to a flush safe point). -/
+  maxDeferSteps : Nat
+  /-- Runtime total-allocation byte accumulator at step `t`. -/
+  totalAllocBytes : Nat → Nat
+  /-- Bytes allocated by step `t → t + 1` (`0` on non-allocation / GC steps; `≥ 1` on any heap alloc). -/
+  allocBytes : Nat → Nat
+  /-- `true` iff step `t → t + 1` is a cycle-capable allocation (`MayCycle(ty) = true`). -/
+  isCycAlloc : Nat → Bool
+  /-- `true` iff step `t → t + 1` is an acyclic/primitive allocation (`MayCycle(ty) = false`, e.g.,
+      `String`, `Vector`, `Tensor`, acyclic `class`, boxed `struct`). -/
+  isAcyclicAlloc : Nat → Bool
+  /-- `true` iff step `t → t + 1` executes a complete `MajorGC` (`runMajorMode TG U mode`). -/
+  isMajor : Nat → Bool
+  /-- `true` iff step `t → t + 1` executes a `MinorGC`. -/
+  isMinor : Nat → Bool
+  /-- `true` iff step `t` invokes explicit request-boundary safe-point polling `gcCollectIfPending`. -/
+  isPollIfPending : Nat → Bool
+  /-- `true` iff step `t` invokes explicit `gc_collect()` / `exit_cleanup()`. -/
+  isExplicitMajor : Nat → Bool
+  /-- Thread-local `DeferGate` entering step `t`. -/
+  gate : Nat → DeferGate
+  /-- Whether step `t` is a flush safe point (e.g., outermost `exitMacro` or allocation check). -/
+  flushPoint : Nat → Bool
+  /-- Concrete `MinorGC` step (`minorGC TG U`, any admissible `U`). -/
+  step_minor : ∀ t, isMinor t = true →
+    isMajor t = false ∧ ∃ U : SurvivorOperator TG, state (t + 1) = (minorGC TG U (state t)).1
+  /-- Concrete `MajorGC` step (`runMajorMode TG U mode`, covering full-drain AND wide/narrow CSR
+      under any admissible `SurvivorOperator U`). -/
+  step_major : ∀ t, isMajor t = true →
+    ∃ (U : SurvivorOperator TG) (mode : DfsFvsMajorMode),
+      state (t + 1) = runMajorMode TG U mode (state t)
+  /-- Concrete non-GC mutator step (`ValidProgramStepNonGC`). -/
+  step_mutator : ∀ t, isMajor t = false → isMinor t = false →
+    ValidProgramStepNonGC TG (state t) (state (t + 1))
+  /-- Allocation classification hygiene: cycle-capable and acyclic allocations are disjoint,
+      GC steps allocate `0` bytes, and `allocBytes t ≥ 1` iff step `t` is a heap allocation. -/
+  alloc_disjoint : ∀ t, ¬ (isCycAlloc t = true ∧ isAcyclicAlloc t = true)
+  alloc_zero_on_gc : ∀ t, (isMajor t = true ∨ isMinor t = true) →
+    allocBytes t = 0 ∧ isCycAlloc t = false ∧ isAcyclicAlloc t = false
+  alloc_bytes_pos_iff : ∀ t, allocBytes t ≥ 1 ↔ (isCycAlloc t = true ∨ isAcyclicAlloc t = true)
+  /-- Byte-accumulator reset upon `MajorGC`. -/
+  totalAllocBytes_reset_major : ∀ t, isMajor t = true → totalAllocBytes (t + 1) = 0
+  /-- Byte-accumulator reset whenever `W(σ) = ∅`. -/
+  totalAllocBytes_reset_W_empty : ∀ t, (state t).sNew = [] → (state t).sOld = [] →
+    totalAllocBytes t = 0
+  /-- Byte-accumulator increment law while `W(σ) ≠ ∅` persists across a non-Major step:
+      every allocation (cycle-capable OR acyclic/primitive) adds `allocBytes t`, and `MinorGC`
+      does NOT reset `totalAllocBytes` while `W ≠ ∅`. -/
+  totalAllocBytes_step_W_nonempty : ∀ t, isMajor t = false →
+    ((state t).sNew ≠ [] ∨ (state t).sOld ≠ []) →
+    ((state (t + 1)).sNew ≠ [] ∨ (state (t + 1)).sOld ≠ []) →
+    totalAllocBytes (t + 1) = totalAllocBytes t + allocBytes t
+  /-- Backstop threshold latching: whenever any allocation (`allocBytes t ≥ 1`, cycle-capable OR
+      acyclic) crosses `totalAllocBytes (t + 1) ≥ B_bytes` while `W ≠ ∅`, `PendingGcKind.major`
+      is latched (or `MajorGC` executes immediately at `t + 1`). -/
+  backstop_threshold_latches : ∀ t, isMajor t = false → allocBytes t ≥ 1 →
+    ((state (t + 1)).sNew ≠ [] ∨ (state (t + 1)).sOld ≠ []) →
+    totalAllocBytes (t + 1) ≥ B_bytes →
+    (gate (t + 1)).pending = .major ∨ isMajor (t + 1) = true
+  /-- Explicit request-boundary `gcCollectIfPending` flushes latched `.major` immediately when
+      `canFlush = true` (`gcDeferDepth = 0, arcReleaseDepth = 0, inGc = false`) and `W ≠ ∅`. -/
+  poll_if_pending_flushes_major : ∀ t, isPollIfPending t = true →
+    (gate t).pending = .major → (gate t).canFlush = true →
+    ((state t).sNew ≠ [] ∨ (state t).sOld ≠ []) →
+    isMajor t = true
+  /-- Explicit `gc_collect()` / `exit_cleanup()` executes `MajorGC` at `canFlush = true` when `W ≠ ∅`. -/
+  explicit_major_executes : ∀ t, isExplicitMajor t = true →
+    (gate t).canFlush = true →
+    ((state t).sNew ≠ [] ∨ (state t).sOld ≠ []) →
+    isMajor t = true
+  /-- `PendingGcKind.major` stickiness across non-Major steps while `W ≠ ∅`. -/
+  pending_major_sticky : ∀ t, (gate t).pending = .major → isMajor t = false →
+    ((state (t + 1)).sNew ≠ [] ∨ (state (t + 1)).sOld ≠ []) →
+    (gate (t + 1)).pending = .major
+  /-- Flush execution: at any flush safe point or `gcCollectIfPending` with `canFlush = true`,
+      latched `.major`, and `W ≠ ∅`, `MajorGC` executes. -/
+  pending_major_flushes : ∀ t, (gate t).pending = .major →
+    (flushPoint t = true ∨ isPollIfPending t = true) → (gate t).canFlush = true →
+    ((state t).sNew ≠ [] ∨ (state t).sOld ≠ []) →
+    isMajor t = true
+  /-- Bounded `DeferGate` deferral window: while `.major` is latched and `W ≠ ∅` persists without
+      `MajorGC` across `[t, t + maxDeferSteps]`, a flush safe point or request-boundary
+      `gcCollectIfPending` with `canFlush = true` occurs within `≤ maxDeferSteps` steps. -/
+  bounded_deferral_flush : ∀ t, (gate t).pending = .major →
+    (∀ j, t ≤ j → j ≤ t + maxDeferSteps →
+      isMajor j = false ∧ ((state j).sNew ≠ [] ∨ (state j).sOld ≠ [])) →
+    ∃ tf, t ≤ tf ∧ tf ≤ t + maxDeferSteps ∧
+      (flushPoint tf = true ∨ isPollIfPending tf = true) ∧ (gate tf).canFlush = true
+
+/-- Every step of `TotalAllocBackstopTrace` is a `ValidProgramStep` (discharging Lemma 29). -/
+theorem TotalAllocBackstopTrace.step_valid {TG : TypeGraph} (tr : TotalAllocBackstopTrace TG)
+    (t : Nat) : ValidProgramStep TG (tr.state t) (tr.state (t + 1)) := by
+  cases hm : tr.isMajor t with
+  | true =>
+    obtain ⟨U, mode, heq⟩ := tr.step_major t hm
+    rw [heq]; exact runMajorMode_validProgramStep U mode (tr.state t)
+  | false =>
+    cases hmin : tr.isMinor t with
+    | true =>
+      obtain ⟨_, U, heq⟩ := tr.step_minor t hmin
+      rw [heq]; exact .minorGC U
+    | false =>
+      exact (tr.step_mutator t hm hmin).toValidProgramStep
+
+/-- Cumulative allocated bytes across ALL heap allocations (cycle-capable + acyclic/primitive)
+    in the half-open interval `[t1, t1 + m)`. -/
+def cumAllocBytes {TG : TypeGraph} (tr : TotalAllocBackstopTrace TG) (t1 : Nat) : Nat → Nat
+  | 0 => 0
+  | m + 1 => cumAllocBytes tr t1 m + tr.allocBytes (t1 + m)
+
+/-- Cumulative count of strictly cycle-capable allocations (`isCycAlloc = true`) in `[t1, t1 + m)`. -/
+def backstopCycAllocCount {TG : TypeGraph} (tr : TotalAllocBackstopTrace TG) (t1 : Nat) : Nat → Nat
+  | 0 => 0
+  | m + 1 => backstopCycAllocCount tr t1 m + if tr.isCycAlloc (t1 + m) then 1 else 0
+
+/-- Cycle-capable-only progress premise `FairF2_W` formulated over `TotalAllocBackstopTrace`. -/
+def BackstopFairF2_W {TG : TypeGraph} (tr : TotalAllocBackstopTrace TG) (t0 : Nat) : Prop :=
+  ∀ t1 ≥ t0,
+    (∀ m, tr.isMajor (t1 + m) = false ∧
+          ((tr.state (t1 + m)).sNew ≠ [] ∨ (tr.state (t1 + m)).sOld ≠ [])) →
+    ∀ k ≥ 1, ∃ m, tr.isCycAlloc (t1 + m) = true ∧ backstopCycAllocCount tr t1 (m + 1) = k
+
+/-- **Weakened Total-Allocation Progress Premise (`FairF2_total_alloc`, M3 & Q3)**:
+    While `W(σ) ≠ ∅` persists without `MajorGC`, EITHER cumulative allocated bytes across ALL heap
+    allocations (including purely acyclic `String`/`Vector`/`Tensor`/acyclic `class` allocations
+    with zero cycle-capable allocations!) eventually reach `tr.B_bytes`, OR an explicit
+    request-boundary `gcCollectIfPending` (with latched `.major`) / explicit `MajorGC` fires. -/
+def FairF2_total_alloc {TG : TypeGraph} (tr : TotalAllocBackstopTrace TG) (t0 : Nat) : Prop :=
+  ∀ t1 ≥ t0,
+    (∀ m, tr.isMajor (t1 + m) = false ∧
+          ((tr.state (t1 + m)).sNew ≠ [] ∨ (tr.state (t1 + m)).sOld ≠ [])) →
+    (∃ m, cumAllocBytes tr t1 m ≥ tr.B_bytes) ∨
+    (∃ m, tr.isPollIfPending (t1 + m) = true ∧
+          (tr.gate (t1 + m)).canFlush = true ∧
+          (tr.gate (t1 + m)).pending = .major) ∨
+    (∃ m, tr.isExplicitMajor (t1 + m) = true ∧
+          (tr.gate (t1 + m)).canFlush = true)
+
+/-- Helper: every cycle-capable allocation contributes at least `1` byte to `cumAllocBytes`. -/
+theorem cumAllocBytes_ge_backstopCycAllocCount {TG : TypeGraph}
+    (tr : TotalAllocBackstopTrace TG) (t1 : Nat) :
+    ∀ m, cumAllocBytes tr t1 m ≥ backstopCycAllocCount tr t1 m := by
+  intro m
+  induction m with
+  | zero => exact Nat.le_refl 0
+  | succ m ih =>
+    unfold cumAllocBytes backstopCycAllocCount
+    cases hc : tr.isCycAlloc (t1 + m) with
+    | false => simp only [Bool.false_eq_true, ite_false, Nat.add_zero]; omega
+    | true =>
+      have hpos : tr.allocBytes (t1 + m) ≥ 1 := (tr.alloc_bytes_pos_iff (t1 + m)).mpr (Or.inl hc)
+      simp only [ite_true]; omega
+
+/-- **Strict Weakening Proof Part 1 (`fairF2_W_implies_fairF2_total_alloc`)**:
+    Whenever every cycle-capable allocation has size `≥ 1` byte (guaranteed on every
+    `TotalAllocBackstopTrace`), `FairF2_W` (`BackstopFairF2_W`) strictly implies `FairF2_total_alloc`. -/
+theorem fairF2_W_implies_fairF2_total_alloc {TG : TypeGraph}
+    (tr : TotalAllocBackstopTrace TG) {t0 : Nat}
+    (hF2W : BackstopFairF2_W tr t0) :
+    FairF2_total_alloc tr t0 := by
+  intro t1 ht1 hall
+  apply Or.inl
+  obtain ⟨m, _, hcnt⟩ := hF2W t1 ht1 hall tr.B_bytes tr.B_bytes_pos
+  have hge := cumAllocBytes_ge_backstopCycAllocCount tr t1 (m + 1)
+  exact ⟨m + 1, by omega⟩
+
+/-- Standalone scheduler-independent stream weakening: on ANY allocation stream `(isCyc, bytes)`
+    where every cycle-capable allocation allocates `≥ 1` byte, unbounded cycle-capable allocations
+    imply unbounded cumulative allocated bytes crossing any `B_bytes ≥ 1`. -/
+theorem stream_unbounded_cyc_implies_unbounded_bytes
+    (isCyc : Nat → Bool) (bytes : Nat → Nat) (B_bytes t0 : Nat)
+    (hB : B_bytes ≥ 1)
+    (hbytes : ∀ t ≥ t0, isCyc t = true → bytes t ≥ 1) :
+    let cycCnt : Nat → Nat → Nat := fun t1 =>
+      Nat.rec 0 (fun m acc => acc + if isCyc (t1 + m) then 1 else 0)
+    let byteSum : Nat → Nat → Nat := fun t1 =>
+      Nat.rec 0 (fun m acc => acc + bytes (t1 + m))
+    (∀ t1 ≥ t0, ∀ k ≥ 1, ∃ m, isCyc (t1 + m) = true ∧ cycCnt t1 (m + 1) = k) →
+    (∀ t1 ≥ t0, ∃ m, byteSum t1 m ≥ B_bytes) := by
+  intro cycCnt byteSum hcyc t1 ht1
+  have hge : ∀ m, byteSum t1 m ≥ cycCnt t1 m := by
+    intro m
+    induction m with
+    | zero => exact Nat.le_refl 0
+    | succ m ih =>
+      change byteSum t1 m + bytes (t1 + m) ≥ cycCnt t1 m + if isCyc (t1 + m) then 1 else 0
+      cases hc : isCyc (t1 + m) with
+      | false => simp only [Bool.false_eq_true, ite_false, Nat.add_zero]; omega
+      | true =>
+        have hb := hbytes (t1 + m) (by omega) hc
+        simp only [ite_true]; omega
+  obtain ⟨m, _, hcnt⟩ := hcyc t1 ht1 B_bytes hB
+  have h := hge (m + 1)
+  exact ⟨m + 1, by omega⟩
+
+/-- Exact byte-accumulator sum along any Major-GC-free, non-empty-`W` suffix `[t1, t1 + m]`. -/
+private theorem totalAllocBytes_suffix_eq {TG : TypeGraph}
+    (tr : TotalAllocBackstopTrace TG) (t1 : Nat) :
+    ∀ m,
+      (∀ j < m, tr.isMajor (t1 + j) = false) →
+      (∀ j ≤ m, (tr.state (t1 + j)).sNew ≠ [] ∨ (tr.state (t1 + j)).sOld ≠ []) →
+      tr.totalAllocBytes (t1 + m) = tr.totalAllocBytes t1 + cumAllocBytes tr t1 m := by
+  intro m
+  induction m with
+  | zero => intro _ _; simp [cumAllocBytes]
+  | succ m ih =>
+    intro hnm hW
+    have hprev := ih (fun j hj => hnm j (Nat.lt_succ_of_lt hj))
+      (fun j hj => hW j (Nat.le_succ_of_le hj))
+    have hstep := tr.totalAllocBytes_step_W_nonempty (t1 + m) (hnm m (Nat.lt_succ_self m))
+      (hW m (Nat.le_succ m)) (by simpa [Nat.add_assoc] using hW (m + 1) (Nat.le_refl _))
+    have heq : t1 + (m + 1) = t1 + m + 1 := by omega
+    rw [heq, hstep, hprev]
+    simp only [cumAllocBytes]
+    omega
+
+/-- Helper: if `cumAllocBytes tr t1 m ≥ 1`, there exists a LAST allocation index `j < m` with
+    `tr.allocBytes (t1 + j) ≥ 1` and `cumAllocBytes tr t1 (j + 1) = cumAllocBytes tr t1 m`. -/
+private theorem exists_last_alloc_of_cumAllocBytes_pos {TG : TypeGraph}
+    (tr : TotalAllocBackstopTrace TG) (t1 : Nat) :
+    ∀ m, cumAllocBytes tr t1 m ≥ 1 →
+      ∃ j < m, tr.allocBytes (t1 + j) ≥ 1 ∧ cumAllocBytes tr t1 (j + 1) = cumAllocBytes tr t1 m := by
+  intro m
+  induction m with
+  | zero => intro h; simp [cumAllocBytes] at h
+  | succ m ih =>
+    intro hpos
+    by_cases hlast : tr.allocBytes (t1 + m) ≥ 1
+    · exact ⟨m, Nat.lt_succ_self m, hlast, rfl⟩
+    · have hz : tr.allocBytes (t1 + m) = 0 := by omega
+      have hsame : cumAllocBytes tr t1 (m + 1) = cumAllocBytes tr t1 m := by
+        simp [cumAllocBytes, hz]
+      obtain ⟨j, hjm, hjpos, hjeq⟩ := ih (by omega)
+      exact ⟨j, Nat.lt_succ_of_lt hjm, hjpos, hjeq.trans hsame.symm⟩
+
+/-- **Core Byte-Crossing Latching Lemma**:
+    Whenever `isMajor = false` on `[t1, t1 + m)`, `W ≠ ∅` on `[t1, t1 + m]`, and
+    `cumAllocBytes tr t1 m ≥ tr.B_bytes`, `PendingGcKind.major` is guaranteed latched (or `MajorGC`
+    already fires) at `t1 + m`. -/
+theorem backstop_cumAllocBytes_forces_latch {TG : TypeGraph}
+    (tr : TotalAllocBackstopTrace TG) (t1 m : Nat)
+    (hnm : ∀ j < m, tr.isMajor (t1 + j) = false)
+    (hW : ∀ j ≤ m, (tr.state (t1 + j)).sNew ≠ [] ∨ (tr.state (t1 + j)).sOld ≠ [])
+    (hge : cumAllocBytes tr t1 m ≥ tr.B_bytes) :
+    (tr.gate (t1 + m)).pending = .major ∨ tr.isMajor (t1 + m) = true := by
+  have hB : tr.B_bytes ≥ 1 := tr.B_bytes_pos
+  obtain ⟨j, hjm, hjpos, hjeq⟩ := exists_last_alloc_of_cumAllocBytes_pos tr t1 m (by omega)
+  have hsum := totalAllocBytes_suffix_eq tr t1 (j + 1)
+    (fun i hi => hnm i (by omega)) (fun i hi => hW i (by omega))
+  have heq_j : t1 + (j + 1) = t1 + j + 1 := by omega
+  have hge_j : tr.totalAllocBytes (t1 + j + 1) ≥ tr.B_bytes := by
+    rw [← heq_j, hsum, hjeq]; omega
+  have hlat_j : (tr.gate (t1 + j + 1)).pending = .major ∨ tr.isMajor (t1 + j + 1) = true :=
+    tr.backstop_threshold_latches (t1 + j) (hnm j hjm) hjpos
+      (by rw [← heq_j]; exact hW (j + 1) (by omega)) hge_j
+  by_cases hjm_eq : j + 1 = m
+  · have hidx : t1 + j + 1 = t1 + m := by omega
+    rwa [hidx] at hlat_j
+  · have hjm_lt : j + 1 < m := by omega
+    have hpend_j : (tr.gate (t1 + j + 1)).pending = .major := by
+      rcases hlat_j with hp | hm
+      · exact hp
+      · have hf := hnm (j + 1) hjm_lt
+        rw [heq_j] at hf
+        rw [hf] at hm; cases hm
+    -- Propagate `pending = .major` from `t1 + j + 1` to `t1 + m` via `pending_major_sticky`
+    have hprop : ∀ d, j + 1 + d ≤ m → (tr.gate (t1 + (j + 1 + d))).pending = .major := by
+      intro d
+      induction d with
+      | zero => intro _; simpa [Nat.add_assoc] using hpend_j
+      | succ d ih =>
+        intro hle
+        have heq_d : t1 + (j + 1 + (d + 1)) = t1 + (j + 1 + d) + 1 := by omega
+        rw [heq_d]
+        exact tr.pending_major_sticky (t1 + (j + 1 + d)) (ih (by omega))
+          (hnm (j + 1 + d) (by omega))
+          (by rw [← heq_d]; exact hW (j + 1 + (d + 1)) hle)
+    have hfin := hprop (m - (j + 1)) (by omega)
+    have hidx : t1 + (j + 1 + (m - (j + 1))) = t1 + m := by omega
+    rw [hidx] at hfin
+    exact Or.inl hfin
+
+/-- **Core Quantitative Clean-State Lemma (Independent of Specific Object `o`)**:
+    Under `FairF2_total_alloc tr t0`, there exist `t_lat ≥ t0` and `t_clean` with
+    `t_lat ≤ t_clean ≤ t_lat + tr.maxDeferSteps + 1` such that:
+    1. Strictly before `t_lat`, cumulative allocated bytes remain `< tr.B_bytes`
+       (`∀ t, t0 ≤ t → t < t_lat → cumAllocBytes tr t0 (t - t0) < tr.B_bytes`);
+    2. At `t_clean`, `WF TG (tr.state t_clean)`, `U(tr.state t_clean) = ∅`, and
+       `verifyFullRescanGammaCount TG (tr.state t_clean) = 0`;
+    3. Moreover, EITHER `W` already emptied at `t_clean` (`sNew = [] ∧ sOld = []`) OR `MajorGC`
+       executed at `t_exec` (`t_lat ≤ t_exec ≤ t_lat + tr.maxDeferSteps`, `t_clean = t_exec + 1`). -/
+theorem total_alloc_backstop_reaches_clean_state {TG : TypeGraph}
+    (tr : TotalAllocBackstopTrace TG) {t0 : Nat}
+    (hF2 : FairF2_total_alloc tr t0) :
+    ∃ t_lat t_clean,
+      t0 ≤ t_lat ∧
+      t_lat ≤ t_clean ∧
+      t_clean ≤ t_lat + tr.maxDeferSteps + 1 ∧
+      (∀ t, t0 ≤ t → t < t_lat → cumAllocBytes tr t0 (t - t0) < tr.B_bytes) ∧
+      WF TG (tr.state t_clean) ∧
+      (∀ x, ¬ SafeState.Unreachable TG (tr.state t_clean) x) ∧
+      verifyFullRescanGammaCount TG (tr.state t_clean) = 0 ∧
+      (((tr.state t_clean).sNew = [] ∧ (tr.state t_clean).sOld = []) ∨
+       ∃ t_exec, t_lat ≤ t_exec ∧ t_exec ≤ t_lat + tr.maxDeferSteps ∧
+         t_clean = t_exec + 1 ∧ tr.isMajor t_exec = true) := by
+  let Hit : Nat → Prop := fun d =>
+    ((tr.state (t0 + d)).sNew = [] ∧ (tr.state (t0 + d)).sOld = []) ∨
+    tr.isMajor (t0 + d) = true ∨
+    (tr.gate (t0 + d)).pending = .major
+  have hex_hit : ∃ d, Hit d := by
+    exact Classical.byContradiction fun hno => by
+      have hall : ∀ m, tr.isMajor (t0 + m) = false ∧
+          ((tr.state (t0 + m)).sNew ≠ [] ∨ (tr.state (t0 + m)).sOld ≠ []) := by
+        intro m
+        have hnh : ¬ Hit m := fun hm => hno ⟨m, hm⟩
+        refine ⟨Bool.eq_false_iff.mpr fun hm => hnh (Or.inr (Or.inl hm)), ?_⟩
+        by_cases hsn : (tr.state (t0 + m)).sNew = []
+        · exact Or.inr fun hso => hnh (Or.inl ⟨hsn, hso⟩)
+        · exact Or.inl hsn
+      rcases hF2 t0 (Nat.le_refl t0) hall with ⟨m, hbytes⟩ | ⟨m, hpoll, hcf, hp⟩ | ⟨m, hexp, hcf⟩
+      · have hlat := backstop_cumAllocBytes_forces_latch tr t0 m
+          (fun j _ => (hall j).1) (fun j _ => (hall j).2) hbytes
+        rcases hlat with hp | hm
+        · exact hno ⟨m, Or.inr (Or.inr hp)⟩
+        · exact hno ⟨m, Or.inr (Or.inl hm)⟩
+      · have hm := tr.poll_if_pending_flushes_major (t0 + m) hpoll hp hcf (hall m).2
+        exact hno ⟨m, Or.inr (Or.inl hm)⟩
+      · have hm := tr.explicit_major_executes (t0 + m) hexp hcf (hall m).2
+        exact hno ⟨m, Or.inr (Or.inl hm)⟩
+  obtain ⟨d_lat, hhit_lat, hmin_lat⟩ := exists_least_offset Hit hex_hit
+  let t_lat := t0 + d_lat
+  have hpre_lt : ∀ t, t0 ≤ t → t < t_lat → cumAllocBytes tr t0 (t - t0) < tr.B_bytes := by
+    intro t ht1 ht2
+    exact Classical.byContradiction fun hnotlt => by
+      have hge : cumAllocBytes tr t0 (t - t0) ≥ tr.B_bytes := by omega
+      have hdt : t - t0 < d_lat := by omega
+      have hnm : ∀ j < t - t0, tr.isMajor (t0 + j) = false := fun j hj =>
+        Bool.eq_false_iff.mpr fun hm => hmin_lat j (by omega) (Or.inr (Or.inl hm))
+      have hW : ∀ j ≤ t - t0, (tr.state (t0 + j)).sNew ≠ [] ∨ (tr.state (t0 + j)).sOld ≠ [] := by
+        intro j hj
+        by_cases hsn : (tr.state (t0 + j)).sNew = []
+        · exact Or.inr fun hso => hmin_lat j (by omega) (Or.inl ⟨hsn, hso⟩)
+        · exact Or.inl hsn
+      have hlat := backstop_cumAllocBytes_forces_latch tr t0 (t - t0) hnm hW hge
+      rcases hlat with hp | hm
+      · exact hmin_lat (t - t0) hdt (Or.inr (Or.inr hp))
+      · exact hmin_lat (t - t0) hdt (Or.inr (Or.inl hm))
+  rcases hhit_lat with ⟨hsn, hso⟩ | hmaj | hpend
+  · -- Case 1: `W(state t_lat) = ∅`
+    have hU := unreachable_empty_of_witnesses_empty (tr.wf t_lat) hsn hso
+    exact ⟨t_lat, t_lat, by omega, Nat.le_refl _, by omega, hpre_lt,
+      tr.wf t_lat, hU, verifyFullRescanGammaCount_eq_zero_of_U_empty (tr.wf t_lat) hU,
+      Or.inl ⟨hsn, hso⟩⟩
+  · -- Case 2: `MajorGC` runs immediately at `t_lat`
+    obtain ⟨U, mode, heq⟩ := tr.step_major t_lat hmaj
+    have hrec := runMajorMode_reclaims_all U mode (tr.wf t_lat)
+    have hvf := runMajorMode_verify_full_rescan_zero U mode (tr.wf t_lat)
+    refine ⟨t_lat, t_lat + 1, by omega, by omega, by omega, hpre_lt,
+      tr.wf (t_lat + 1), ?_, ?_, Or.inr ⟨t_lat, Nat.le_refl _, by omega, rfl, hmaj⟩⟩
+    · rw [heq]; exact hrec.2.1
+    · rw [heq]; exact hvf
+  · -- Case 3: `pending = .major` latched at `t_lat`; within `[t_lat, t_lat + maxDeferSteps]`,
+    -- either `W` empties or `MajorGC` executes!
+    by_cases hex_emp : ∃ t_w, t_lat ≤ t_w ∧ t_w ≤ t_lat + tr.maxDeferSteps ∧
+        (tr.state t_w).sNew = [] ∧ (tr.state t_w).sOld = []
+    · obtain ⟨t_w, hw1, hw2, hsn, hso⟩ := hex_emp
+      have hU := unreachable_empty_of_witnesses_empty (tr.wf t_w) hsn hso
+      exact ⟨t_lat, t_w, by omega, hw1, by omega, hpre_lt,
+        tr.wf t_w, hU, verifyFullRescanGammaCount_eq_zero_of_U_empty (tr.wf t_w) hU,
+        Or.inl ⟨hsn, hso⟩⟩
+    · by_cases hex_maj : ∃ t_exec, t_lat ≤ t_exec ∧ t_exec ≤ t_lat + tr.maxDeferSteps ∧
+          tr.isMajor t_exec = true
+      · obtain ⟨t_exec, he1, he2, hmaj_e⟩ := hex_maj
+        obtain ⟨U, mode, heq⟩ := tr.step_major t_exec hmaj_e
+        have hrec := runMajorMode_reclaims_all U mode (tr.wf t_exec)
+        have hvf := runMajorMode_verify_full_rescan_zero U mode (tr.wf t_exec)
+        refine ⟨t_lat, t_exec + 1, by omega, by omega, by omega, hpre_lt,
+          tr.wf (t_exec + 1), ?_, ?_, Or.inr ⟨t_exec, he1, he2, rfl, hmaj_e⟩⟩
+        · rw [heq]; exact hrec.2.1
+        · rw [heq]; exact hvf
+      · exfalso
+        have hwin : ∀ j, t_lat ≤ j → j ≤ t_lat + tr.maxDeferSteps →
+            tr.isMajor j = false ∧ ((tr.state j).sNew ≠ [] ∨ (tr.state j).sOld ≠ []) := by
+          intro j hj1 hj2
+          refine ⟨Bool.eq_false_iff.mpr fun hm => hex_maj ⟨j, hj1, hj2, hm⟩, ?_⟩
+          by_cases hsn : (tr.state j).sNew = []
+          · exact Or.inr fun hso => hex_emp ⟨j, hj1, hj2, hsn, hso⟩
+          · exact Or.inl hsn
+        have hpend_win : ∀ d ≤ tr.maxDeferSteps, (tr.gate (t_lat + d)).pending = .major := by
+          intro d
+          induction d with
+          | zero => intro _; simpa using hpend
+          | succ d ih =>
+            intro hd
+            have heq : t_lat + (d + 1) = t_lat + d + 1 := by omega
+            rw [heq]
+            exact tr.pending_major_sticky (t_lat + d) (ih (by omega))
+              (hwin (t_lat + d) (by omega) (by omega)).1
+              (hwin (t_lat + d + 1) (by omega) (by omega)).2
+        obtain ⟨tf, htf1, htf2, hfp, hcf⟩ := tr.bounded_deferral_flush t_lat hpend hwin
+        have hpend_tf : (tr.gate tf).pending = .major := by
+          have h := hpend_win (tf - t_lat) (by omega)
+          have heq : t_lat + (tf - t_lat) = tf := by omega
+          rwa [heq] at h
+        have hmaj_tf := tr.pending_major_flushes tf hpend_tf hfp hcf (hwin tf htf1 htf2).2
+        exact hex_maj ⟨tf, htf1, htf2, hmaj_tf⟩
+
+/-- **Companion Corollary (`theorem_30_total_alloc_backstop_forces_majorGC`)**:
+    Whenever `W ≠ ∅` persists until the first `MajorGC` at or after `t0`, `FairF2_total_alloc`
+    deterministically forces a complete `MajorGC` at some `t_exec ∈ [t_lat, t_lat + tr.maxDeferSteps]`
+    (with `< B_bytes` allocated prior to latching at `t_lat`), achieving `WF`, `U(σ*) = ∅`, and
+    `verifyFullRescanGammaCount = 0`. -/
+theorem theorem_30_total_alloc_backstop_forces_majorGC {TG : TypeGraph}
+    (tr : TotalAllocBackstopTrace TG) {t0 : Nat}
+    (hF2 : FairF2_total_alloc tr t0)
+    (hW_until_major : ∀ t ≥ t0, (∀ j, t0 ≤ j → j < t → tr.isMajor j = false) →
+      (tr.state t).sNew ≠ [] ∨ (tr.state t).sOld ≠ []) :
+    ∃ t_lat t_exec,
+      t0 ≤ t_lat ∧
+      t_lat ≤ t_exec ∧
+      t_exec ≤ t_lat + tr.maxDeferSteps ∧
+      (∀ t, t0 ≤ t → t < t_lat → cumAllocBytes tr t0 (t - t0) < tr.B_bytes) ∧
+      tr.isMajor t_exec = true ∧
+      WF TG (tr.state (t_exec + 1)) ∧
+      (∀ x, ¬ SafeState.Unreachable TG (tr.state (t_exec + 1)) x) ∧
+      verifyFullRescanGammaCount TG (tr.state (t_exec + 1)) = 0 := by
+  obtain ⟨t_lat, t_clean, h1, h2, h3, hpre, hwf, hU, hvf, hcase⟩ :=
+    total_alloc_backstop_reaches_clean_state tr hF2
+  rcases hcase with ⟨hsn, hso⟩ | ⟨t_exec, he1, he2, rfl, hmaj⟩
+  · -- If `W` emptied at `t_clean`, then some `MajorGC` MUST have already occurred before `t_clean`!
+    have hex_maj : ∃ j, t0 ≤ j ∧ j < t_clean ∧ tr.isMajor j = true := by
+      exact Classical.byContradiction fun hno => by
+        have hnm : ∀ j, t0 ≤ j → j < t_clean → tr.isMajor j = false := fun j hj1 hj2 =>
+          Bool.eq_false_iff.mpr fun hm => hno ⟨j, hj1, hj2, hm⟩
+        rcases hW_until_major t_clean (by omega) hnm with hne | hne
+        · exact hne hsn
+        · exact hne hso
+    obtain ⟨j, hj1, hj2, hmaj_j⟩ := hex_maj
+    -- Pick the FIRST `MajorGC` at or after `t0`
+    obtain ⟨d_m, hmaj_d, hmin_d⟩ := exists_least_offset (fun d => tr.isMajor (t0 + d) = true)
+      ⟨j - t0, by rwa [show t0 + (j - t0) = j by omega]⟩
+    let t_exec := t0 + d_m
+    have hdm_le : d_m ≤ j - t0 := Classical.byContradiction fun hlt =>
+      hmin_d (j - t0) (by omega) (by rwa [show t0 + (j - t0) = j by omega])
+    have ht_exec_le : t_exec ≤ t_lat + tr.maxDeferSteps := by omega
+    obtain ⟨U, mode, heq⟩ := tr.step_major t_exec hmaj_d
+    have hrec := runMajorMode_reclaims_all U mode (tr.wf t_exec)
+    have hvf' := runMajorMode_verify_full_rescan_zero U mode (tr.wf t_exec)
+    by_cases hle : t_lat ≤ t_exec
+    · refine ⟨t_lat, t_exec, h1, hle, ht_exec_le, hpre, hmaj_d, tr.wf (t_exec + 1), ?_, ?_⟩
+      · rw [heq]; exact hrec.2.1
+      · rw [heq]; exact hvf'
+    · refine ⟨t_exec, t_exec, by omega, Nat.le_refl _, by omega,
+        fun t ht1 ht2 => hpre t ht1 (by omega), hmaj_d, tr.wf (t_exec + 1), ?_, ?_⟩
+      · rw [heq]; exact hrec.2.1
+      · rw [heq]; exact hvf'
+  · exact ⟨t_lat, t_exec, h1, he1, he2, hpre, hmaj, hwf, hU, hvf⟩
+
+/-- **Theorem 30 (Total-Allocation Byte-Backstop Liveness — Closing M3 & Q3)**
+    (`theorem_30_total_alloc_backstop_liveness`):
+    For EVERY initially unreachable ARC object `o ∈ U(tr.state t0)`, under
+    `--sscc-total-alloc-backstop=tr.B_bytes` (`tr.B_bytes ≥ 1`), weakened progress premise
+    `FairF2_total_alloc tr t0` (requiring ONLY total allocated bytes across ALL heap allocations —
+    including purely acyclic `String`/`Vector`/`Tensor`/acyclic `class` streams with ZERO
+    cycle-capable allocations — or explicit `gcCollectIfPending`/`MajorGC`), and bounded
+    `DeferGate` deferral (`tr.maxDeferSteps`):
+    1. **Disjunctive Liveness** (matching `theorem_3B_AI_reclaimed_or_weak_resurrected` /
+       `theorem_30_reclaimed_or_weak_resurrected`):
+       `∃ t2 ≥ t0, o ∉ (tr.state t2).liveIds ∨ WeakResurrected TG tr.state t0 t2 o`;
+    2. **Explicit Quantitative Byte-Delay & Deferral-Window Bound**:
+       EITHER `o` is weakly resurrected via an ancestor `WeakUpgrade` prior to collection
+       (`∃ t2 ≥ t0, WeakResurrected TG tr.state t0 t2 o`),
+       OR there exist `t_lat`, `t_clean`, `t2` with `t0 ≤ t_lat ≤ t_clean ≤ t_lat + tr.maxDeferSteps + 1`,
+       `t0 ≤ t2 ≤ t_clean`, strictly `< tr.B_bytes` bytes allocated prior to latching
+       (`∀ t, t0 ≤ t → t < t_lat → cumAllocBytes tr t0 (t - t0) < tr.B_bytes`),
+       `o ∉ (tr.state t2).liveIds` (reclaimed within `≤ B_bytes` + bounded deferral window!),
+       and at `t_clean` full completeness holds:
+       `WF TG (tr.state t_clean)`, `U(tr.state t_clean) = ∅`, and
+       `verifyFullRescanGammaCount TG (tr.state t_clean) = 0`! -/
+theorem theorem_30_total_alloc_backstop_liveness {TG : TypeGraph}
+    (tr : TotalAllocBackstopTrace TG) {t0 : Nat} {o : ObjId}
+    (hU0 : SafeState.Unreachable TG (tr.state t0) o)
+    (ho_arc : ∀ t ≥ t0, o ∈ (tr.state t).liveIds → (tr.state t).isArc o = true)
+    (hF2 : FairF2_total_alloc tr t0) :
+    (∃ t2 ≥ t0, o ∉ (tr.state t2).liveIds ∨ WeakResurrected TG tr.state t0 t2 o) ∧
+    ((∃ t2 ≥ t0, WeakResurrected TG tr.state t0 t2 o) ∨
+     (∃ t_lat t_clean t2,
+       t0 ≤ t_lat ∧
+       t_lat ≤ t_clean ∧
+       t_clean ≤ t_lat + tr.maxDeferSteps + 1 ∧
+       t0 ≤ t2 ∧ t2 ≤ t_clean ∧
+       (∀ t, t0 ≤ t → t < t_lat → cumAllocBytes tr t0 (t - t0) < tr.B_bytes) ∧
+       o ∉ (tr.state t2).liveIds ∧
+       WF TG (tr.state t_clean) ∧
+       (∀ x, ¬ SafeState.Unreachable TG (tr.state t_clean) x) ∧
+       verifyFullRescanGammaCount TG (tr.state t_clean) = 0)) := by
+  have hreentry := validProgramTrace_reentry_only_via_weakUpgrade tr.state tr.wf tr.step_valid
+  by_cases hres : ∃ t ≥ t0, (∀ j, t0 ≤ j → j ≤ t → o ∈ (tr.state j).liveIds) ∧
+      SafeState.Reach_heap TG (tr.state t) o
+  · obtain ⟨t, ht, hlive, hr⟩ := hres
+    obtain ⟨t2, ht2, _, hwr⟩ :=
+      exists_first_weak_resurrection_of_live_prefix tr.state hU0 ho_arc hreentry ht hlive hr
+    exact ⟨⟨t2, ht2, Or.inr hwr⟩, Or.inl ⟨t2, ht2, hwr⟩⟩
+  · obtain ⟨t_lat, t_clean, h1, h2, h3, hpre, hwf, hU, hvf, _⟩ :=
+      total_alloc_backstop_reaches_clean_state tr hF2
+    have hex_recl : ∃ t2, t0 ≤ t2 ∧ t2 ≤ t_clean ∧ o ∉ (tr.state t2).liveIds := by
+      exact Classical.byContradiction fun hno => by
+        have hlive_all : ∀ j, t0 ≤ j → j ≤ t_clean → o ∈ (tr.state j).liveIds := fun j hj1 hj2 =>
+          Classical.byContradiction fun hnot => hno ⟨j, hj1, hj2, hnot⟩
+        have hnot_reach : ¬ SafeState.Reach_heap TG (tr.state t_clean) o := fun hr =>
+          hres ⟨t_clean, by omega, hlive_all, hr⟩
+        have hUc : SafeState.Unreachable TG (tr.state t_clean) o :=
+          ⟨ho_arc t_clean (by omega) (hlive_all t_clean (by omega) (Nat.le_refl _)), hnot_reach⟩
+        exact hU o hUc
+    obtain ⟨t2, ht2_1, ht2_2, hrecl⟩ := hex_recl
+    exact ⟨⟨t2, ht2_1, Or.inl hrecl⟩,
+      Or.inr ⟨t_lat, t_clean, t2, h1, h2, h3, ht2_1, ht2_2, hpre, hrecl, hwf, hU, hvf⟩⟩
+
+/-- **Persistent-Unreachability Specialization (`theorem_30_total_alloc_backstop_persistent_liveness`)**:
+    When `o` is persistently strongly unreachable (`∀ t ≥ t0, o ∈ (tr.state t).liveIds → Unreachable o`),
+    `o` is deterministically reclaimed directly at `t_clean` (`o ∉ (tr.state t_clean).liveIds`)
+    with `< tr.B_bytes` allocated prior to latching + `≤ tr.maxDeferSteps + 1` deferral steps,
+    achieving `U(tr.state t_clean) = ∅` and `verifyFullRescanGammaCount = 0`. -/
+theorem theorem_30_total_alloc_backstop_persistent_liveness {TG : TypeGraph}
+    (tr : TotalAllocBackstopTrace TG) {t0 : Nat} {o : ObjId}
+    (hpers : ∀ t ≥ t0, o ∈ (tr.state t).liveIds → SafeState.Unreachable TG (tr.state t) o)
+    (hF2 : FairF2_total_alloc tr t0) :
+    ∃ t_lat t_clean,
+      t0 ≤ t_lat ∧
+      t_lat ≤ t_clean ∧
+      t_clean ≤ t_lat + tr.maxDeferSteps + 1 ∧
+      (∀ t, t0 ≤ t → t < t_lat → cumAllocBytes tr t0 (t - t0) < tr.B_bytes) ∧
+      o ∉ (tr.state t_clean).liveIds ∧
+      WF TG (tr.state t_clean) ∧
+      (∀ x, ¬ SafeState.Unreachable TG (tr.state t_clean) x) ∧
+      verifyFullRescanGammaCount TG (tr.state t_clean) = 0 := by
+  obtain ⟨t_lat, t_clean, h1, h2, h3, hpre, hwf, hU, hvf, _⟩ :=
+    total_alloc_backstop_reaches_clean_state tr hF2
+  have hrecl : o ∉ (tr.state t_clean).liveIds := fun hmem =>
+    hU o (hpers t_clean (by omega) hmem)
+  exact ⟨t_lat, t_clean, h1, h2, h3, hpre, hrecl, hwf, hU, hvf⟩
+
+/-! ### 5.14.3 Strict Separation Witness: Pure Acyclic Service Stream (`0` Cycle-Capable Allocations) -/
+
+/-- Concrete detached unreachable 1-cycle state over `dir4bTG`:
+    - Object `0` (`NodeA`, `MayCycle = true`, `strongSlots = [0, 1]`): self-loop `0 -(0)-> 0`,
+      slot 1 = `null`, `rc = 1`, `roots 0 = 0`, promoted witness `sOld = [0]`, `sNew = []`;
+    - `U(σ_0) = {0} ≠ ∅`, `W(σ_0) = {0} ≠ ∅`. -/
+def fix7bDetachedCycleState : SafeState where
+  liveIds := [0]
+  liveIds_nodup := by decide
+  heap := fun o =>
+    if o = 0 then
+      some ⟨0, 1, false, fun s => if s = 0 then some (Val.ptr 0) else if s = 1 then some Val.null else none, false, true⟩
+    else none
+  heap_dom := fun o => by by_cases h : o = 0 <;> simp [h]
+  roots := fun _ => 0
+  weakIds := []
+  weakIds_nodup := by decide
+  weakCB := fun _ => none
+  weakCB_dom := fun _ => by simp
+  sNew := []
+  sNew_nodup := by decide
+  sOld := [0]
+  sOld_nodup := by decide
+  allocCtr := 0
+
+private theorem fix7bDetachedCycleState_edges :
+    (fix7bDetachedCycleState.G_heap dir4bTG).edges = [⟨0, 0, 0⟩] := by
+  decide
+
+theorem fix7bDetachedCycleState_wf : WF dir4bTG fix7bDetachedCycleState := by
+  have hin0 : inDeg (fix7bDetachedCycleState.G_heap dir4bTG) 0 = 1 := by
+    unfold inDeg; rw [fix7bDetachedCycleState_edges]; decide
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [fix7bDetachedCycleState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs0 : s = 0
+        · subst hs0; simp [dir4bTG]
+        · by_cases hs1 : s = 1 <;> simp [dir4bTG, hs0, hs1]
+      · simp [fix7bDetachedCycleState, h0] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [fix7bDetachedCycleState, ite_true, Option.some.injEq] at hr; subst hr
+        change 1 = inDeg _ 0 + 0; omega
+      · simp [fix7bDetachedCycleState, h0] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [fix7bDetachedCycleState, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · simp [fix7bDetachedCycleState, h0] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [fix7bDetachedCycleState, ite_true, Option.some.injEq] at hr; subst hr; decide
+      · simp [fix7bDetachedCycleState, h0] at hr
+    i3_root_closure := fun _ ho => by simp [fix7bDetachedCycleState] at ho
+    i3_heap_closure := fun o r s v hr _ hval => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [fix7bDetachedCycleState, ite_true, Option.some.injEq] at hr; subst hr
+        by_cases hs0 : s = 0
+        · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+        · by_cases hs1 : s = 1 <;> simp [hs0, hs1] at hval
+      · simp [fix7bDetachedCycleState, h0] at hr
+    i3_weak_closure := fun _ _ h => by simp [fix7bDetachedCycleState] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [fix7bDetachedCycleState, ite_true, Option.some.injEq] at hr; subst hr
+        simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · simp [fix7bDetachedCycleState, h0] at hr
+    i4_disjoint := fun _ ⟨h, _⟩ => by cases h
+    i4_subset_cyc := fun o hw => by
+      rcases hw with h | h
+      · cases h
+      · simp only [fix7bDetachedCycleState, List.mem_cons, List.not_mem_nil, or_false] at h
+        subst h; decide
+    i4_header_bit := fun o r hr => by
+      by_cases h0 : o = 0
+      · subst h0; simp only [fix7bDetachedCycleState, ite_true, Option.some.injEq] at hr; subst hr
+        simp [SafeState.witnesses, fix7bDetachedCycleState]
+      · simp [fix7bDetachedCycleState, h0] at hr
+    i5_dfvs := fun v hcyc => by
+      have hE : (inducedSubgraph (fix7bDetachedCycleState.G_heap dir4bTG)
+          (fun x => ¬ fix7bDetachedCycleState.witnesses x)).edges = [] := by decide
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+    i6_prim_leaf_closure := fun e he ru _ hru _ hprim => by
+      rw [fix7bDetachedCycleState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he
+      simp only [fix7bDetachedCycleState, ite_true, Option.some.injEq] at hru; subst hru
+      simp [dir4bTG] at hprim
+    i6_type_graph := fun e he ru rv hru hrv _ => by
+      rw [fix7bDetachedCycleState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he
+      simp only [fix7bDetachedCycleState, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+      exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+  }
+
+theorem fix7bDetachedCycleState_unreach_iff :
+    ∀ o, SafeState.Unreachable dir4bTG fix7bDetachedCycleState o ↔ o = 0 := by
+  intro o
+  constructor
+  · intro ⟨harc, _⟩
+    have hm := SafeState.isArc_mem_liveIds harc
+    simpa [fix7bDetachedCycleState] using hm
+  · rintro rfl
+    refine ⟨by decide, fun ⟨_, r0, hr0, _⟩ => ?_⟩
+    simp [SafeState.rootSupp, fix7bDetachedCycleState] at hr0
+
+/-- State after allocating a single purely acyclic/primitive object (`id = 1`, `ty = 4`,
+    `MayCycle 4 = false`, `isPrimLeaf 4 = true`, e.g., `String`/`Vector`/`Tensor`) alongside
+    the detached unreachable cycle `0 -> 0`. -/
+def fix7bAcyclicAllocState : SafeState :=
+  execAlloc dir4bTG fix7bDetachedCycleState 1 (by decide) 4
+
+private theorem fix7bAcyclicAllocState_edges :
+    (fix7bAcyclicAllocState.G_heap dir4bTG).edges = [⟨0, 0, 0⟩] := by
+  decide
+
+theorem fix7bAcyclicAllocState_wf : WF dir4bTG fix7bAcyclicAllocState := by
+  have hin0 : inDeg (fix7bAcyclicAllocState.G_heap dir4bTG) 0 = 1 := by
+    unfold inDeg; rw [fix7bAcyclicAllocState_edges]; decide
+  have hin1 : inDeg (fix7bAcyclicAllocState.G_heap dir4bTG) 1 = 0 := by
+    unfold inDeg; rw [fix7bAcyclicAllocState_edges]; decide
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bAcyclicAllocState, execAlloc, ite_true, Option.some.injEq] at hr; subst hr
+        simp [dir4bTG]
+      · by_cases h0 : o = 0
+        · subst h0
+          simp only [fix7bAcyclicAllocState, execAlloc, h1, ite_false, fix7bDetachedCycleState,
+            ite_true, Option.some.injEq] at hr; subst hr
+          by_cases hs0 : s = 0
+          · subst hs0; simp [dir4bTG]
+          · by_cases hs1 : s = 1 <;> simp [dir4bTG, hs0, hs1]
+        · simp [fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState, h0, h1] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bAcyclicAllocState, execAlloc, ite_true, Option.some.injEq] at hr; subst hr
+        change 1 = inDeg _ 1 + (0 + 1); omega
+      · by_cases h0 : o = 0
+        · subst h0
+          simp only [fix7bAcyclicAllocState, execAlloc, h1, ite_false, fix7bDetachedCycleState,
+            ite_true, Option.some.injEq] at hr; subst hr
+          change 1 = inDeg _ 0 + 0; omega
+        · simp [fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState, h0, h1] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bAcyclicAllocState, execAlloc, ite_true, Option.some.injEq] at hr; subst hr; cases himm
+      · by_cases h0 : o = 0
+        · subst h0
+          simp only [fix7bAcyclicAllocState, execAlloc, h1, ite_false, fix7bDetachedCycleState,
+            ite_true, Option.some.injEq] at hr; subst hr; cases himm
+        · simp [fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState, h0, h1] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bAcyclicAllocState, execAlloc, ite_true, Option.some.injEq] at hr; subst hr; decide
+      · by_cases h0 : o = 0
+        · subst h0
+          simp only [fix7bAcyclicAllocState, execAlloc, h1, ite_false, fix7bDetachedCycleState,
+            ite_true, Option.some.injEq] at hr; subst hr; decide
+        · simp [fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState, h0, h1] at hr
+    i3_root_closure := fun o ho => by
+      by_cases h1 : o = 1
+      · subst h1; decide
+      · simp [fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState, h1] at ho
+    i3_heap_closure := fun o r s v hr hs hval => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bAcyclicAllocState, execAlloc, ite_true, Option.some.injEq] at hr; subst hr
+        simp [dir4bTG] at hs
+      · by_cases h0 : o = 0
+        · subst h0
+          simp only [fix7bAcyclicAllocState, execAlloc, h1, ite_false, fix7bDetachedCycleState,
+            ite_true, Option.some.injEq] at hr; subst hr
+          by_cases hs0 : s = 0
+          · subst hs0; simp only [ite_true, Option.some.injEq, Val.ptr.injEq] at hval; subst hval; decide
+          · by_cases hs1 : s = 1 <;> simp [hs0, hs1] at hval
+        · simp [fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState, h0, h1] at hr
+    i3_weak_closure := fun _ _ h => by simp [fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bAcyclicAllocState, execAlloc, ite_true, Option.some.injEq] at hr; subst hr
+        simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · by_cases h0 : o = 0
+        · subst h0
+          simp only [fix7bAcyclicAllocState, execAlloc, h1, ite_false, fix7bDetachedCycleState,
+            ite_true, Option.some.injEq] at hr; subst hr
+          simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+        · simp [fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState, h0, h1] at hr
+    i4_disjoint := fun _ ⟨h, _⟩ => by cases h
+    i4_subset_cyc := fun o hw => by
+      rcases hw with h | h
+      · cases h
+      · simp only [fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState, List.mem_cons,
+          List.not_mem_nil, or_false] at h
+        subst h; decide
+    i4_header_bit := fun o r hr => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bAcyclicAllocState, execAlloc, ite_true, Option.some.injEq] at hr; subst hr
+        simp [SafeState.witnesses, fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState]
+      · by_cases h0 : o = 0
+        · subst h0
+          simp only [fix7bAcyclicAllocState, execAlloc, h1, ite_false, fix7bDetachedCycleState,
+            ite_true, Option.some.injEq] at hr; subst hr
+          simp [SafeState.witnesses, fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState]
+        · simp [fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState, h0, h1] at hr
+    i5_dfvs := fun v hcyc => by
+      have hE : (inducedSubgraph (fix7bAcyclicAllocState.G_heap dir4bTG)
+          (fun x => ¬ fix7bAcyclicAllocState.witnesses x)).edges = [] := by decide
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+    i6_prim_leaf_closure := fun e he ru _ hru _ hprim => by
+      rw [fix7bAcyclicAllocState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he
+      simp only [fix7bAcyclicAllocState, execAlloc, show (0 : ObjId) ≠ 1 by decide, ite_false,
+        fix7bDetachedCycleState, ite_true, Option.some.injEq] at hru; subst hru
+      simp [dir4bTG] at hprim
+    i6_type_graph := fun e he ru rv hru hrv _ => by
+      rw [fix7bAcyclicAllocState_edges] at he
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he
+      simp only [fix7bAcyclicAllocState, execAlloc, show (0 : ObjId) ≠ 1 by decide, ite_false,
+        fix7bDetachedCycleState, ite_true, Option.some.injEq] at hru hrv; subst hru; subst hrv
+      exact ⟨by decide, 0, by decide, ⟨⟨0, (), 0⟩, by decide, rfl, rfl⟩, Or.inr (Or.inl rfl)⟩
+  }
+
+theorem fix7bAcyclicAllocState_unreach_0 :
+    SafeState.Unreachable dir4bTG fix7bAcyclicAllocState 0 := by
+  refine ⟨by decide, fun ⟨_, r0, hr0, hwalk⟩ => ?_⟩
+  have hr0_1 : r0 = 1 := by
+    by_cases h1 : r0 = 1
+    · exact h1
+    · exfalso; simp [SafeState.rootSupp, fix7bAcyclicAllocState, execAlloc, fix7bDetachedCycleState, h1] at hr0
+  subst hr0_1
+  cases hwalk with
+  | step hadj _ =>
+    obtain ⟨e, he, hsrc, _⟩ := hadj
+    rw [fix7bAcyclicAllocState_edges] at he
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at he; subst he
+    simp at hsrc
+
+private theorem safeState_ext {σ₁ σ₂ : SafeState}
+    (h1 : σ₁.liveIds = σ₂.liveIds)
+    (h2 : σ₁.heap = σ₂.heap)
+    (h3 : σ₁.roots = σ₂.roots)
+    (h4 : σ₁.weakIds = σ₂.weakIds)
+    (h5 : σ₁.weakCB = σ₂.weakCB)
+    (h6 : σ₁.sNew = σ₂.sNew)
+    (h7 : σ₁.sOld = σ₂.sOld)
+    (h8 : σ₁.allocCtr = σ₂.allocCtr) : σ₁ = σ₂ := by
+  cases σ₁; cases σ₂; simp only at *; subst h1 h2 h3 h4 h5 h6 h7 h8; rfl
+
+/-- Dropping the temporary root of the newly allocated acyclic object `1` immediately frees `1`
+    via pure ARC `CascadeRelease` (`rc: 1 → 0`), returning bit-identically to `fix7bDetachedCycleState`! -/
+theorem fix7bAcyclicAllocState_dropRoot_eq :
+    execDropRoot dir4bTG fix7bAcyclicAllocState 1 = fix7bDetachedCycleState := by
+  let σd := fix7bAcyclicAllocState.decRoot 1
+  have harc : σd.isArc 1 = true := by decide
+  have hedges_len : (σd.G_heap dir4bTG).edges.length = 1 := by decide
+  have hchildren : σd.arcChildren dir4bTG 1 = [] := by decide
+  have hstep1 : cascadeStep dir4bTG σd 1 [] = (σd.deleteObj 1, [], true) := by
+    unfold cascadeStep
+    have h1 : σd.heap 1 = some ⟨4, 1, false, fun s => if s ∈ dir4bTG.strongSlots 4 then some Val.null else none, false, false⟩ := rfl
+    rw [h1]
+    simp only [show ¬ (1 > 1) by decide, ite_false, hchildren, List.nil_append]
+  have hcr : (cascadeRelease dir4bTG σd [1]).1 = σd.deleteObj 1 := by
+    unfold cascadeRelease
+    dsimp only
+    rw [hedges_len]
+    change (cascadeReleaseFuel dir4bTG 2 σd [1] [] 0 0).1 = σd.deleteObj 1
+    dsimp only [cascadeReleaseFuel]
+    rw [hstep1]
+    rfl
+  have hdrop : execDropRoot dir4bTG fix7bAcyclicAllocState 1 = σd.deleteObj 1 := by
+    unfold execDropRoot
+    dsimp only
+    change (if σd.isArc 1 = true then (cascadeRelease dir4bTG σd [1]).1 else σd) = σd.deleteObj 1
+    simp only [harc, ite_true, hcr]
+  rw [hdrop]
+  apply safeState_ext
+  · decide
+  · funext x
+    unfold SafeState.deleteObj σd SafeState.decRoot fix7bAcyclicAllocState execAlloc
+    dsimp only
+    by_cases hx1 : x = 1
+    · subst hx1; simp [fix7bDetachedCycleState]
+    · simp [hx1]
+  · funext x
+    unfold SafeState.deleteObj σd SafeState.decRoot fix7bAcyclicAllocState execAlloc
+    dsimp only
+    by_cases hx1 : x = 1
+    · subst hx1; simp [fix7bDetachedCycleState]
+    · simp [hx1]
+  · decide
+  · funext cb
+    simp [SafeState.deleteObj, σd, SafeState.decRoot, fix7bAcyclicAllocState, execAlloc,
+      fix7bDetachedCycleState]
+  · decide
+  · decide
+  · decide
+
+/-- Concrete empty state (parameterized by `allocCtr`) reached after `MajorGC` reclaims the
+    detached cycle in `fix7bDetachedCycleState`. -/
+def fix7bEmptyState (ctr : Nat) : SafeState where
+  liveIds := []
+  liveIds_nodup := List.nodup_nil
+  heap := fun _ => none
+  heap_dom := fun _ => by simp
+  roots := fun _ => 0
+  weakIds := []
+  weakIds_nodup := List.nodup_nil
+  weakCB := fun _ => none
+  weakCB_dom := fun _ => by simp
+  sNew := []
+  sNew_nodup := List.nodup_nil
+  sOld := []
+  sOld_nodup := List.nodup_nil
+  allocCtr := ctr
+
+/-- `runMajorMode dir4bTG U mode fix7bDetachedCycleState` reclaims `0` completely, yielding
+    `fix7bEmptyState` (regardless of admissible `U` and collection `mode`!). -/
+theorem fix7bDetachedCycleState_major_eq_empty (U : SurvivorOperator dir4bTG)
+    (mode : DfsFvsMajorMode) :
+    let σc := runMajorMode dir4bTG U mode fix7bDetachedCycleState
+    σc = fix7bEmptyState σc.allocCtr := by
+  intro σc
+  have hsound : MultiRoundSoundSpec dir4bTG fix7bDetachedCycleState σc := by
+    dsimp only [σc, runMajorMode]
+    cases mode with
+    | fullDrain => exact theorem_2_majorGC_sound U fix7bDetachedCycleState_wf
+    | dirtySeedWide => exact theorem_2_dirtySeedMajorGC_sound U fix7bDetachedCycleState_wf
+    | dirtySeedNarrow f => exact theorem_4B_dirtySeedMajorGCNarrow_sound U f fix7bDetachedCycleState_wf
+  have hrec := runMajorMode_reclaims_all U mode fix7bDetachedCycleState_wf
+  have h0_out : 0 ∉ σc.liveIds := hrec.2.2 0 ((fix7bDetachedCycleState_unreach_iff 0).mpr rfl)
+  have hlive_nil : σc.liveIds = [] := by
+    cases hl : σc.liveIds with
+    | nil => rfl
+    | cons x _ =>
+      have hx_in : x ∈ σc.liveIds := by rw [hl]; exact List.mem_cons_self ..
+      have hx : x ∈ fix7bDetachedCycleState.liveIds := hsound.sub.1 x hx_in
+      simp only [fix7bDetachedCycleState, List.mem_cons, List.not_mem_nil, or_false] at hx
+      subst hx
+      exact absurd hx_in h0_out
+  have hheap_none : σc.heap = fun _ => none := by
+    funext x
+    cases hx : σc.heap x with
+    | none => rfl
+    | some _ =>
+      have hm : x ∈ σc.liveIds := (σc.heap_dom x).mp (by simp [hx])
+      rw [hlive_nil] at hm; cases hm
+  have hsNew_nil : σc.sNew = [] := by
+    cases hsn : σc.sNew with
+    | nil => rfl
+    | cons w _ =>
+      have hm := SafeState.isCycObj_mem_liveIds
+        (hrec.1.i4_subset_cyc w (Or.inl (by rw [hsn]; exact List.mem_cons_self ..)))
+      rw [hlive_nil] at hm; cases hm
+  have hsOld_nil : σc.sOld = [] := by
+    cases hso : σc.sOld with
+    | nil => rfl
+    | cons w _ =>
+      have hm := SafeState.isCycObj_mem_liveIds
+        (hrec.1.i4_subset_cyc w (Or.inr (by rw [hso]; exact List.mem_cons_self ..)))
+      rw [hlive_nil] at hm; cases hm
+  apply safeState_ext hlive_nil hheap_none
+  · exact hsound.roots_eq
+  · exact hsound.weakIds_eq
+  · funext cb; rw [hsound.weakCB_spec cb]; rfl
+  · exact hsNew_nil
+  · exact hsOld_nil
+  · rfl
+
+/-- Allocating acyclic type `4` on `fix7bEmptyState ctr` preserves `WF` and immediately returns to
+    `fix7bEmptyState ctr` upon `execDropRoot ... 1`. -/
+def fix7bEmptyAcyclicState (ctr : Nat) : SafeState :=
+  execAlloc dir4bTG (fix7bEmptyState ctr) 1 (by simp [fix7bEmptyState]) 4
+
+private theorem fix7bEmptyAcyclicState_edges (ctr : Nat) :
+    ((fix7bEmptyAcyclicState ctr).G_heap dir4bTG).edges = [] := by
+  simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, SafeState.G_heap,
+    SafeState.heapEdges, SafeState.objStrongEdges, dir4bTG]
+
+theorem fix7bEmptyAcyclicState_wf (ctr : Nat) : WF dir4bTG (fix7bEmptyAcyclicState ctr) := by
+  have hin1 : inDeg ((fix7bEmptyAcyclicState ctr).G_heap dir4bTG) 1 = 0 := by
+    unfold inDeg; rw [fix7bEmptyAcyclicState_edges]; decide
+  exact {
+    slots_dom := fun o r hr s => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, ite_true, Option.some.injEq] at hr
+        subst hr; simp [dir4bTG]
+      · simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, h1] at hr
+    i1_arc_accounting := fun o r hr _ => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, ite_true, Option.some.injEq] at hr
+        subst hr; change 1 = inDeg _ 1 + (0 + 1); omega
+      · simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, h1] at hr
+    i1_immortal := fun o r hr himm => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, ite_true, Option.some.injEq] at hr
+        subst hr; cases himm
+      · simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, h1] at hr
+    i2_live_pos := fun o r hr => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, ite_true, Option.some.injEq] at hr
+        subst hr; decide
+      · simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, h1] at hr
+    i3_root_closure := fun o ho => by
+      by_cases h1 : o = 1
+      · subst h1; simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState]
+      · simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, h1] at ho
+    i3_heap_closure := fun o r s v hr hs _ => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, ite_true, Option.some.injEq] at hr
+        subst hr; simp [dir4bTG] at hs
+      · simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, h1] at hr
+    i3_weak_closure := fun _ _ h => by simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState] at h
+    i3_weak_unique := fun o r hr => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, ite_true, Option.some.injEq] at hr
+        subst hr; simp only [Bool.false_eq_true, false_iff]; rintro ⟨_, _, h, _, _⟩; cases h
+      · simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, h1] at hr
+    i4_disjoint := fun _ ⟨h, _⟩ => by cases h
+    i4_subset_cyc := fun _ hw => by rcases hw with h | h <;> cases h
+    i4_header_bit := fun o r hr => by
+      by_cases h1 : o = 1
+      · subst h1; simp only [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, ite_true, Option.some.injEq] at hr
+        subst hr; simp [SafeState.witnesses, fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState]
+      · simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, h1] at hr
+    i5_dfvs := fun v hcyc => by
+      have hE : (inducedSubgraph ((fix7bEmptyAcyclicState ctr).G_heap dir4bTG)
+          (fun x => ¬ (fix7bEmptyAcyclicState ctr).witnesses x)).edges = [] := by
+        unfold inducedSubgraph; simp [fix7bEmptyAcyclicState_edges]
+      cases hcyc with
+      | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+      | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+    i6_prim_leaf_closure := fun e he => by rw [fix7bEmptyAcyclicState_edges] at he; cases he
+    i6_type_graph := fun e he => by rw [fix7bEmptyAcyclicState_edges] at he; cases he
+  }
+
+theorem fix7bEmptyState_wf (ctr : Nat) : WF dir4bTG (fix7bEmptyState ctr) where
+  slots_dom := fun _ _ h => by simp [fix7bEmptyState] at h
+  i1_arc_accounting := fun _ _ h => by simp [fix7bEmptyState] at h
+  i1_immortal := fun _ _ h => by simp [fix7bEmptyState] at h
+  i2_live_pos := fun _ _ h => by simp [fix7bEmptyState] at h
+  i3_root_closure := fun _ h => by simp [fix7bEmptyState] at h
+  i3_heap_closure := fun _ _ _ _ h => by simp [fix7bEmptyState] at h
+  i3_weak_closure := fun _ _ h => by simp [fix7bEmptyState] at h
+  i3_weak_unique := fun _ _ h => by simp [fix7bEmptyState] at h
+  i4_disjoint := fun _ ⟨h, _⟩ => by cases h
+  i4_subset_cyc := fun _ hw => by rcases hw with h | h <;> cases h
+  i4_header_bit := fun _ _ h => by simp [fix7bEmptyState] at h
+  i5_dfvs := fun _ hcyc => by
+    have hE : (inducedSubgraph ((fix7bEmptyState ctr).G_heap dir4bTG)
+        (fun x => ¬ (fix7bEmptyState ctr).witnesses x)).edges = [] := by
+      unfold inducedSubgraph; simp [SafeState.G_heap, SafeState.heapEdges, fix7bEmptyState]
+    cases hcyc with
+    | single hadj => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+    | step hadj _ => obtain ⟨e, he, _, _⟩ := hadj; rw [hE] at he; cases he
+  i6_prim_leaf_closure := fun _ he => by
+    simp [SafeState.G_heap, SafeState.heapEdges, fix7bEmptyState] at he
+  i6_type_graph := fun _ he => by
+    simp [SafeState.G_heap, SafeState.heapEdges, fix7bEmptyState] at he
+
+theorem fix7bEmptyAcyclicState_dropRoot_eq (ctr : Nat) :
+    execDropRoot dir4bTG (fix7bEmptyAcyclicState ctr) 1 = fix7bEmptyState 0 := by
+  let σd := (fix7bEmptyAcyclicState ctr).decRoot 1
+  have harc : σd.isArc 1 = true := by
+    simp [SafeState.isArc, σd, SafeState.decRoot, fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState]
+  have hedges_len : (σd.G_heap dir4bTG).edges.length = 0 := by
+    have hE : (σd.G_heap dir4bTG).edges = [] := by
+      simp [σd, SafeState.decRoot, fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState,
+        SafeState.G_heap, SafeState.heapEdges, SafeState.objStrongEdges, dir4bTG]
+    simp [hE]
+  have hchildren : σd.arcChildren dir4bTG 1 = [] := by
+    simp [SafeState.arcChildren, SafeState.objStrongEdges, σd, SafeState.decRoot,
+      fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState, dir4bTG]
+  have hstep1 : cascadeStep dir4bTG σd 1 [] = (σd.deleteObj 1, [], true) := by
+    unfold cascadeStep
+    have h1 : σd.heap 1 = some ⟨4, 1, false, fun s => if s ∈ dir4bTG.strongSlots 4 then some Val.null else none, false, false⟩ := rfl
+    rw [h1]
+    simp only [show ¬ (1 > 1) by decide, ite_false, hchildren, List.nil_append]
+  have hcr : (cascadeRelease dir4bTG σd [1]).1 = σd.deleteObj 1 := by
+    unfold cascadeRelease; dsimp only; rw [hedges_len]
+    change (cascadeReleaseFuel dir4bTG 1 σd [1] [] 0 0).1 = σd.deleteObj 1
+    dsimp only [cascadeReleaseFuel]; rw [hstep1]
+  have hdrop : execDropRoot dir4bTG (fix7bEmptyAcyclicState ctr) 1 = σd.deleteObj 1 := by
+    unfold execDropRoot; dsimp only
+    change (if σd.isArc 1 = true then (cascadeRelease dir4bTG σd [1]).1 else σd) = σd.deleteObj 1
+    simp only [harc, ite_true, hcr]
+  rw [hdrop]
+  apply safeState_ext
+  · simp [SafeState.deleteObj, σd, SafeState.decRoot, fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState]
+  · funext x
+    unfold SafeState.deleteObj σd SafeState.decRoot fix7bEmptyAcyclicState execAlloc fix7bEmptyState
+    dsimp only; by_cases hx1 : x = 1 <;> simp [hx1]
+  · funext x
+    unfold SafeState.deleteObj σd SafeState.decRoot fix7bEmptyAcyclicState execAlloc fix7bEmptyState
+    dsimp only; by_cases hx1 : x = 1 <;> simp [hx1]
+  · rfl
+  · funext cb
+    simp [SafeState.deleteObj, σd, SafeState.decRoot, fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState]
+  · rfl
+  · rfl
+  · simp [SafeState.deleteObj, σd, SafeState.decRoot, fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState]
+
+/-- Concrete pure acyclic service-stream trace WITHOUT `--sscc-total-alloc-backstop`
+    (`FullOperationalAITrace dir4bTG`): detached cycle `0 -> 0` sits in `S_old = [0]` while the
+    service endlessly allocates and drops pure acyclic type-`4` buffers (`0` cycle-capable allocs). -/
+def pureAcyclicNoBackstopTrace : FullOperationalAITrace dir4bTG where
+  state := fun t => if t % 2 = 0 then fix7bDetachedCycleState else fix7bAcyclicAllocState
+  wf := fun t => by split; exact fix7bDetachedCycleState_wf; exact fix7bAcyclicAllocState_wf
+  isCycAlloc := fun _ => false
+  isMajor := fun _ => false
+  isMinor := fun _ => false
+  majorLiveBase := fun _ => 1
+  majorBackoff := fun _ => T_min
+  wAllocCtr := fun _ => 0
+  wLiveBase := fun _ => 0
+  gate := fun _ => ⟨0, 0, false, .none⟩
+  flushPoint := fun _ => true
+  step_minor := fun _ h => by cases h
+  step_major := fun _ h => by cases h
+  step_mutator := fun t _ _ => by
+    by_cases heven : t % 2 = 0
+    · have hodd : (t + 1) % 2 ≠ 0 := by omega
+      simp only [heven, hodd, ite_true, ite_false]
+      exact ValidProgramStepNonGC.alloc (by decide) 4
+    · have heven' : (t + 1) % 2 = 0 := by omega
+      simp only [heven, heven', ite_false, ite_true]
+      rw [← fix7bAcyclicAllocState_dropRoot_eq]
+      exact ValidProgramStepNonGC.dropRoot (by decide)
+  liveCyc_step := fun t _ => by
+    have h0 : liveCycCount dir4bTG fix7bDetachedCycleState = 1 := by decide
+    have h1 : liveCycCount dir4bTG fix7bAcyclicAllocState = 1 := by decide
+    split <;> split <;> simp [h0, h1]
+  major_epoch_step_nonempty := fun t _ _ _ => by
+    have h0 : fix7bDetachedCycleState.allocCtr = 0 := rfl
+    have h1 : fix7bAcyclicAllocState.allocCtr = 0 := by decide
+    split <;> split <;> simp [h0, h1]
+  major_threshold_latches := fun _ _ hc => by cases hc
+  w_only_step := fun t _ _ hso => by
+    split at hso <;> simp [fix7bDetachedCycleState, fix7bAcyclicAllocState, execAlloc] at hso
+  w_backstop_latches := fun _ _ _ hc => by cases hc
+  pending_major_sticky := fun _ hp => by cases hp
+  pending_major_flushes := fun _ hp => by cases hp
+  bounded_deferral_flush := fun _ hp => by cases hp
+
+/-- Concrete pure acyclic service-stream trace WITH `--sscc-total-alloc-backstop=B_bytes`
+    (`B_bytes ≥ 1`, acyclic buffer size `b_bytes ≥ 1`, ANY admissible `U`, ANY `mode : DfsFvsMajorMode`):
+    - Steps `0 .. 2 * N - 1` (`N = ⌈B_bytes / b_bytes⌉`): `N` pure acyclic alloc/drop cycles
+      (`MayCycle = false`, `b_bytes` bytes each, `0` cycle-capable allocations);
+    - On the `N`-th allocation (step `2 * (N - 1) → 2 * N - 1`, nested at `gcDeferDepth = 1`),
+      `totalAllocBytes` hits `N * b_bytes ≥ B_bytes` and latches `PendingGcKind.major`;
+    - Step `2 * N - 1 → 2 * N` drops the request buffer (`execDropRoot`) and exits deferral (`gcDeferDepth = 0`);
+    - Step `2 * N → 2 * N + 1` polls request-boundary `gcCollectIfPending`, executing complete
+      `MajorGC` (`runMajorMode dir4bTG U mode`), reclaiming `100%` of `U(σ_0) = {0}` and emptying `W`;
+    - For all `t ≥ 2 * N + 1`, the service continues allocating and dropping `b_bytes` acyclic buffers
+      forever with `W = ∅`, `totalAllocBytes = 0`, and `U = ∅`! -/
+noncomputable def pureAcyclicBackstopTrace (B_bytes b_bytes : Nat) (hB : B_bytes ≥ 1) (hb : b_bytes ≥ 1)
+    (U : SurvivorOperator dir4bTG) (mode : DfsFvsMajorMode) : TotalAllocBackstopTrace dir4bTG :=
+  let N : Nat := (B_bytes + b_bytes - 1) / b_bytes
+  let σc : SafeState := runMajorMode dir4bTG U mode fix7bDetachedCycleState
+  let ctr : Nat := σc.allocCtr
+  have hσc_eq : σc = fix7bEmptyState ctr := fix7bDetachedCycleState_major_eq_empty U mode
+  have hN_pos : N ≥ 1 := by
+    dsimp only [N]
+    have hge : b_bytes ≤ B_bytes + b_bytes - 1 := by omega
+    exact (Nat.le_div_iff_mul_le (by omega)).mpr (by omega)
+  have hN_lt : (N - 1) * b_bytes < B_bytes := by
+    have hdiv := Nat.div_add_mod (B_bytes + b_bytes - 1) b_bytes
+    have hmod := Nat.mod_lt (B_bytes + b_bytes - 1) (show 0 < b_bytes by omega)
+    have hmul : (N - 1) * b_bytes + b_bytes = N * b_bytes := by
+      cases hN : N with | zero => omega | succ k => simp [Nat.succ_mul]
+    have : N * b_bytes ≤ B_bytes + b_bytes - 1 := by
+      dsimp only [N]; rw [Nat.mul_comm]; omega
+    omega
+  have hN_ge : N * b_bytes ≥ B_bytes := by
+    have hdiv := Nat.div_add_mod (B_bytes + b_bytes - 1) b_bytes
+    have hmod := Nat.mod_lt (B_bytes + b_bytes - 1) (show 0 < b_bytes by omega)
+    have : N * b_bytes + (B_bytes + b_bytes - 1) % b_bytes = B_bytes + b_bytes - 1 := by
+      dsimp only [N]; rw [Nat.mul_comm]; exact hdiv
+    omega
+  have hσc_wf : WF dir4bTG (fix7bEmptyState ctr) := by
+    rw [← hσc_eq]; exact (runMajorMode_reclaims_all U mode fix7bDetachedCycleState_wf).1
+  { state := fun t =>
+      if t ≤ 2 * N then
+        if t % 2 = 0 then fix7bDetachedCycleState else fix7bAcyclicAllocState
+      else if t = 2 * N + 1 then
+        fix7bEmptyState ctr
+      else if t = 2 * N + 2 then
+        fix7bEmptyAcyclicState ctr
+      else
+        if (t - (2 * N + 1)) % 2 = 0 then fix7bEmptyState 0 else fix7bEmptyAcyclicState 0
+    wf := fun t => by
+      by_cases hle : t ≤ 2 * N
+      · simp only [hle, ite_true]
+        split; exact fix7bDetachedCycleState_wf; exact fix7bAcyclicAllocState_wf
+      · by_cases h1 : t = 2 * N + 1
+        · subst h1; simp only [hle, ite_false, ite_true]; exact hσc_wf
+        · by_cases h2 : t = 2 * N + 2
+          · subst h2; simp only [hle, h1, ite_false, ite_true]; exact fix7bEmptyAcyclicState_wf ctr
+          · simp only [hle, h1, h2, ite_false]
+            split; exact fix7bEmptyState_wf 0; exact fix7bEmptyAcyclicState_wf 0
+    B_bytes := B_bytes
+    B_bytes_pos := hB
+    maxDeferSteps := 1
+    totalAllocBytes := fun t =>
+      if t ≤ 2 * N then ((t + 1) / 2) * b_bytes else 0
+    allocBytes := fun t =>
+      if t < 2 * N then (if t % 2 = 0 then b_bytes else 0)
+      else if t = 2 * N then 0
+      else if (t - (2 * N + 1)) % 2 = 0 then b_bytes else 0
+    isCycAlloc := fun _ => false
+    isAcyclicAlloc := fun t =>
+      if t < 2 * N then decide (t % 2 = 0)
+      else if t = 2 * N then false
+      else decide ((t - (2 * N + 1)) % 2 = 0)
+    isMajor := fun t => decide (t = 2 * N)
+    isMinor := fun _ => false
+    isPollIfPending := fun t => decide (t = 2 * N)
+    isExplicitMajor := fun _ => false
+    gate := fun t =>
+      if t = 2 * N - 1 then ⟨1, 0, false, .major⟩
+      else if t = 2 * N then ⟨0, 0, false, .major⟩
+      else ⟨0, 0, false, .none⟩
+    flushPoint := fun t => decide (t ≠ 2 * N - 1)
+    step_minor := fun _ h => by cases h
+    step_major := fun t hm => by
+      have ht : t = 2 * N := of_decide_eq_true hm
+      subst ht
+      refine ⟨U, mode, ?_⟩
+      have h1 : ¬ (2 * N + 1 ≤ 2 * N) := by omega
+      have h3 : (2 * N) % 2 = 0 := by omega
+      simp only [h1, h3, Nat.le_refl, ite_true, ite_false]
+      exact hσc_eq.symm
+    step_mutator := fun t hmaj _ => by
+      have hne : t ≠ 2 * N := by intro h; subst h; simp at hmaj
+      by_cases hlt : t < 2 * N
+      · have hle1 : t ≤ 2 * N := by omega
+        have hle2 : t + 1 ≤ 2 * N := by omega
+        simp only [hle1, hle2, ite_true]
+        by_cases heven : t % 2 = 0
+        · have hodd : (t + 1) % 2 ≠ 0 := by omega
+          simp only [heven, hodd, ite_true, ite_false]
+          exact ValidProgramStepNonGC.alloc (by decide) 4
+        · have heven' : (t + 1) % 2 = 0 := by omega
+          simp only [heven, heven', ite_false, ite_true]
+          rw [← fix7bAcyclicAllocState_dropRoot_eq]
+          exact ValidProgramStepNonGC.dropRoot (by decide)
+      · by_cases ht1 : t = 2 * N + 1
+        · subst ht1
+          have ha : ¬ (2 * N + 1 ≤ 2 * N) := by omega
+          have hb1 : ¬ (2 * N + 1 + 1 ≤ 2 * N) := by omega
+          have hc : 2 * N + 1 + 1 ≠ 2 * N + 1 := by omega
+          have hd : 2 * N + 1 + 1 = 2 * N + 2 := by omega
+          simp only [ha, hb1, hc, hd, ite_false, ite_true]
+          exact ValidProgramStepNonGC.alloc (by simp [fix7bEmptyState]) 4
+        · by_cases ht2 : t = 2 * N + 2
+          · subst ht2
+            have ha : ¬ (2 * N + 2 ≤ 2 * N) := by omega
+            have hb1 : ¬ (2 * N + 2 + 1 ≤ 2 * N) := by omega
+            have hc1 : 2 * N + 2 ≠ 2 * N + 1 := by omega
+            have hc2 : 2 * N + 2 + 1 ≠ 2 * N + 1 := by omega
+            have hd2 : 2 * N + 2 + 1 ≠ 2 * N + 2 := by omega
+            have hev : (2 * N + 2 + 1 - (2 * N + 1)) % 2 = 0 := by omega
+            simp only [ha, hb1, hc1, hc2, hd2, hev, ite_false, ite_true]
+            rw [← fix7bEmptyAcyclicState_dropRoot_eq ctr]
+            exact ValidProgramStepNonGC.dropRoot
+              (by simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState])
+          · have hgt1 : ¬ (t ≤ 2 * N) := by omega
+            have hgt2 : ¬ (t + 1 ≤ 2 * N) := by omega
+            have hne1s : t + 1 ≠ 2 * N + 1 := by omega
+            have hne2s : t + 1 ≠ 2 * N + 2 := by omega
+            simp only [hgt1, hgt2, ht1, ht2, hne1s, hne2s, ite_false]
+            by_cases heven : (t - (2 * N + 1)) % 2 = 0
+            · have hodd : (t + 1 - (2 * N + 1)) % 2 ≠ 0 := by omega
+              simp only [heven, hodd, ite_true, ite_false]
+              exact ValidProgramStepNonGC.alloc (by simp [fix7bEmptyState]) 4
+            · have heven' : (t + 1 - (2 * N + 1)) % 2 = 0 := by omega
+              simp only [heven, heven', ite_false, ite_true]
+              rw [← fix7bEmptyAcyclicState_dropRoot_eq 0]
+              exact ValidProgramStepNonGC.dropRoot
+                (by simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState])
+    alloc_disjoint := fun _ ⟨h, _⟩ => by cases h
+    alloc_zero_on_gc := fun t hgc => by
+      rcases hgc with hm | hmin
+      · have ht : t = 2 * N := of_decide_eq_true hm
+        subst ht
+        simp [Nat.lt_irrefl]
+      · cases hmin
+    alloc_bytes_pos_iff := fun t => by
+      by_cases hlt : t < 2 * N
+      · simp only [hlt, ite_true, Bool.false_eq_true, false_or, decide_eq_true_eq]
+        by_cases hev : t % 2 = 0 <;> simp [hev, hb]
+      · by_cases heq : t = 2 * N
+        · subst heq; simp [Nat.lt_irrefl]
+        · simp only [hlt, heq, ite_false, Bool.false_eq_true, false_or, decide_eq_true_eq]
+          by_cases hev : (t - (2 * N + 1)) % 2 = 0 <;> simp [hev, hb]
+    totalAllocBytes_reset_major := fun t hm => by
+      have ht : t = 2 * N := of_decide_eq_true hm
+      subst ht
+      simp [show ¬ (2 * N + 1 ≤ 2 * N) by omega]
+    totalAllocBytes_reset_W_empty := fun t _ hso => by
+      by_cases hle : t ≤ 2 * N
+      · exfalso
+        simp only [hle, ite_true] at hso
+        split at hso <;> simp [fix7bDetachedCycleState, fix7bAcyclicAllocState, execAlloc] at hso
+      · simp [hle]
+    totalAllocBytes_step_W_nonempty := fun t hmaj _ hW2 => by
+      have hne : t ≠ 2 * N := by intro h; subst h; simp at hmaj
+      by_cases hlt : t < 2 * N
+      · have hle1 : t ≤ 2 * N := by omega
+        have hle2 : t + 1 ≤ 2 * N := by omega
+        simp only [hle1, hle2, hlt, ite_true]
+        by_cases hev : t % 2 = 0
+        · simp only [hev, ite_true]
+          have hq : (t + 1 + 1) / 2 = (t + 1) / 2 + 1 := by omega
+          rw [hq, Nat.add_mul, Nat.one_mul]
+        · simp only [hev, ite_false, Nat.add_zero]
+          have hq : (t + 1 + 1) / 2 = (t + 1) / 2 := by omega
+          rw [hq]
+      · exfalso
+        have hgt2 : ¬ (t + 1 ≤ 2 * N) := by omega
+        simp only [hgt2, ite_false] at hW2
+        split at hW2
+        · rcases hW2 with h | h <;> exact h rfl
+        · split at hW2
+          · rcases hW2 with h | h <;> simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState] at h
+          · split at hW2
+            · rcases hW2 with h | h <;> exact h rfl
+            · rcases hW2 with h | h <;> simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState] at h
+    backstop_threshold_latches := fun t hmaj halloc hW2 hge => by
+      have hne : t ≠ 2 * N := by intro h; subst h; simp at hmaj
+      by_cases hlt : t < 2 * N
+      · have hle2 : t + 1 ≤ 2 * N := by omega
+        simp only [hle2, ite_true] at hge
+        have hev : t % 2 = 0 := by
+          simp only [hlt, ite_true] at halloc
+          exact Classical.byContradiction fun hne_ev => by simp [hne_ev] at halloc
+        have ht_eq : t + 1 = 2 * N - 1 := by
+          exact Classical.byContradiction fun hne_last => by
+            have hle_prev : (t + 1 + 1) / 2 ≤ N - 1 := by omega
+            have hmul_le : ((t + 1 + 1) / 2) * b_bytes ≤ (N - 1) * b_bytes :=
+              Nat.mul_le_mul_right b_bytes hle_prev
+            omega
+        left; simp [ht_eq]
+      · exfalso
+        have hgt2 : ¬ (t + 1 ≤ 2 * N) := by omega
+        simp only [hgt2, ite_false] at hW2
+        split at hW2
+        · rcases hW2 with h | h <;> exact h rfl
+        · split at hW2
+          · rcases hW2 with h | h <;> simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState] at h
+          · split at hW2
+            · rcases hW2 with h | h <;> exact h rfl
+            · rcases hW2 with h | h <;> simp [fix7bEmptyAcyclicState, execAlloc, fix7bEmptyState] at h
+    poll_if_pending_flushes_major := fun t hpoll _ _ _ => hpoll
+    explicit_major_executes := fun _ hexp => by cases hexp
+    pending_major_sticky := fun t hp hmaj _ => by
+      by_cases h1 : t = 2 * N - 1
+      · subst h1
+        have heq : 2 * N - 1 + 1 = 2 * N := by omega
+        have hne1 : 2 * N ≠ 2 * N - 1 := by omega
+        simp [heq, hne1]
+      · by_cases h2 : t = 2 * N
+        · subst h2; simp at hmaj
+        · simp [h1, h2] at hp
+    pending_major_flushes := fun t hp _ hcf _ => by
+      by_cases h1 : t = 2 * N - 1
+      · subst h1; simp [DeferGate.canFlush] at hcf
+      · by_cases h2 : t = 2 * N
+        · subst h2; simp
+        · simp [h1, h2] at hp
+    bounded_deferral_flush := fun t hp hwin => by
+      by_cases h1 : t = 2 * N - 1
+      · subst h1
+        refine ⟨2 * N, by omega, by omega, Or.inr (by simp), ?_⟩
+        have hne1 : 2 * N ≠ 2 * N - 1 := by omega
+        simp [hne1, DeferGate.canFlush]
+      · by_cases h2 : t = 2 * N
+        · subst h2
+          have hmaj := (hwin (2 * N) (Nat.le_refl _) (by omega)).1
+          simp at hmaj
+        · simp [h1, h2] at hp }
+
+/-- **Strict Separation Witness (`pureAcyclicServiceStream_satisfies_total_alloc_not_F2_W`)**:
+    For EVERY `B_bytes ≥ 1`, EVERY acyclic allocation size `b_bytes ≥ 1`, ANY admissible
+    `SurvivorOperator U`, and ANY Major collection mode `mode` (full-drain, wide CSR, narrow CSR):
+    Starting from `fix7bDetachedCycleState` (`WF`, detached unreachable cycle `U(σ_0) = {0}`),
+    on the pure acyclic service stream (`MayCycle = false` type-`4` allocations of `b_bytes` bytes,
+    `0` cycle-capable allocations ever):
+    1. **Without `--sscc-total-alloc-backstop`** (`pureAcyclicNoBackstopTrace`):
+       `0` cycle-capable allocations occur, **`OpFairF2_W` FAILS** (non-vacuously!), and the detached
+       cycle `0` leaks forever (`∀ t, 0 ∈ liveIds ∧ Unreachable 0`);
+    2. **With `--sscc-total-alloc-backstop=B_bytes`** (`pureAcyclicBackstopTrace`):
+       - `0` cycle-capable allocations ever occur (`∀ t, isCycAlloc t = false`),
+       - Pure acyclic byte allocations are unbounded across ALL suffixes
+         (`∀ t1, ∃ m, cumAllocBytes tr t1 m ≥ B_bytes`),
+       - `FairF2_total_alloc tr 0` holds,
+       - Within `N = ⌈B_bytes / b_bytes⌉` acyclic allocations (`t_exec = 2 * N`), `MajorGC` fires
+         and reclaims **100% of `U(σ_0)`** (`∀ o, Unreachable σ_0 o → o ∉ liveIds`, `U(σ*) = ∅`,
+         and `verifyFullRescanGammaCount = 0`)! -/
+theorem pureAcyclicServiceStream_satisfies_total_alloc_not_F2_W
+    (B_bytes b_bytes : Nat) (hB : B_bytes ≥ 1) (hb : b_bytes ≥ 1)
+    (U : SurvivorOperator dir4bTG) (mode : DfsFvsMajorMode) :
+    let trNo := pureAcyclicNoBackstopTrace
+    let trYes := pureAcyclicBackstopTrace B_bytes b_bytes hB hb U mode
+    let N := (B_bytes + b_bytes - 1) / b_bytes
+    -- (1) Without backstop: `FairF2_W` fails and detached cycle `0` leaks forever
+    (∀ t, trNo.isCycAlloc t = false) ∧
+    (¬ OpFairF2_W trNo 0) ∧
+    (∀ t, 0 ∈ (trNo.state t).liveIds ∧ SafeState.Unreachable dir4bTG (trNo.state t) 0) ∧
+    -- (2) With total-alloc backstop: `0` cycle-capable allocs, unbounded acyclic bytes,
+    --     `FairF2_total_alloc` holds, and `MajorGC` reclaims 100% of `U(σ_0)`!
+    (∀ t, trYes.isCycAlloc t = false) ∧
+    (∀ t1, ∃ m, cumAllocBytes trYes t1 m ≥ B_bytes) ∧
+    FairF2_total_alloc trYes 0 ∧
+    trYes.isMajor (2 * N) = true ∧
+    (∀ o, SafeState.Unreachable dir4bTG (trYes.state 0) o →
+      o ∉ (trYes.state (2 * N + 1)).liveIds) ∧
+    (∀ o, ¬ SafeState.Unreachable dir4bTG (trYes.state (2 * N + 1)) o) ∧
+    verifyFullRescanGammaCount dir4bTG (trYes.state (2 * N + 1)) = 0 := by
+  intro trNo trYes N
+  have hN_pos : N ≥ 1 := by
+    dsimp only [N]
+    exact (Nat.le_div_iff_mul_le (by omega)).mpr (by omega)
+  have hN_ge : N * b_bytes ≥ B_bytes := by
+    have hdiv := Nat.div_add_mod (B_bytes + b_bytes - 1) b_bytes
+    have hmod := Nat.mod_lt (B_bytes + b_bytes - 1) (show 0 < b_bytes by omega)
+    have : N * b_bytes + (B_bytes + b_bytes - 1) % b_bytes = B_bytes + b_bytes - 1 := by
+      dsimp only [N]; rw [Nat.mul_comm]; exact hdiv
+    omega
+  -- Part 1: Without backstop, `OpFairF2_W` fails and `0` leaks forever
+  have hno_F2W : ¬ OpFairF2_W trNo 0 := by
+    intro hF2
+    have hall : ∀ m, trNo.isMajor (0 + m) = false ∧
+        ((trNo.state (0 + m)).sNew ≠ [] ∨ (trNo.state (0 + m)).sOld ≠ []) := by
+      intro m
+      refine ⟨rfl, Or.inr ?_⟩
+      dsimp only [trNo, pureAcyclicNoBackstopTrace]
+      split <;> simp [fix7bDetachedCycleState, fix7bAcyclicAllocState, execAlloc]
+    obtain ⟨m, hc, _⟩ := hF2 0 (Nat.le_refl 0) hall 1 (Nat.le_refl 1)
+    cases hc
+  have hno_leak : ∀ t, 0 ∈ (trNo.state t).liveIds ∧ SafeState.Unreachable dir4bTG (trNo.state t) 0 := by
+    intro t
+    dsimp only [trNo, pureAcyclicNoBackstopTrace]
+    split
+    · exact ⟨by decide, (fix7bDetachedCycleState_unreach_iff 0).mpr rfl⟩
+    · exact ⟨by decide, fix7bAcyclicAllocState_unreach_0⟩
+  -- Part 2: Unbounded acyclic bytes on `trYes` across EVERY suffix `t1`
+  have hunbounded_bytes : ∀ t1, ∃ m, cumAllocBytes trYes t1 m ≥ B_bytes := by
+    intro t1
+    -- Every 2-step block starting at or after `2 * N + 1` allocates `b_bytes` bytes!
+    have hstart : ∃ s ≥ t1, s ≥ 2 * N + 1 ∧ (s - (2 * N + 1)) % 2 = 0 := by
+      let base := max t1 (2 * N + 1)
+      by_cases hev : (base - (2 * N + 1)) % 2 = 0
+      · exact ⟨base, Nat.le_max_left .., Nat.le_max_right .., hev⟩
+      · exact ⟨base + 1, by omega, by omega, by omega⟩
+    obtain ⟨s, hs1, hs2, hsev⟩ := hstart
+    have hpair : ∀ k, cumAllocBytes trYes t1 ((s - t1) + 2 * k) ≥ k * b_bytes := by
+      intro k
+      induction k with
+      | zero => simp
+      | succ k ih =>
+        have heq1 : (s - t1) + 2 * (k + 1) = ((s - t1) + 2 * k) + 1 + 1 := by omega
+        rw [heq1]
+        simp only [cumAllocBytes]
+        have hidx : t1 + ((s - t1) + 2 * k) = s + 2 * k := by omega
+        have hgt : ¬ (s + 2 * k < 2 * N) := by omega
+        have hne : s + 2 * k ≠ 2 * N := by omega
+        have hev_k : (s + 2 * k - (2 * N + 1)) % 2 = 0 := by omega
+        have halloc_k : trYes.allocBytes (t1 + ((s - t1) + 2 * k)) = b_bytes := by
+          rw [hidx]
+          change (if s + 2 * k < 2 * N then _ else if s + 2 * k = 2 * N then 0
+                  else if (s + 2 * k - (2 * N + 1)) % 2 = 0 then b_bytes else 0) = b_bytes
+          simp [hgt, hne, hev_k]
+        rw [halloc_k]
+        have hmul : (k + 1) * b_bytes = k * b_bytes + b_bytes := by
+          rw [Nat.add_mul, Nat.one_mul]
+        omega
+    exact ⟨(s - t1) + 2 * N, Nat.le_trans hN_ge (hpair N)⟩
+  have hF2_yes : FairF2_total_alloc trYes 0 := fun t1 _ _ => Or.inl (hunbounded_bytes t1)
+  have hmaj_yes : trYes.isMajor (2 * N) = true := by
+    change decide (2 * N = 2 * N) = true; simp
+  have hstate0 : trYes.state 0 = fix7bDetachedCycleState := by
+    let ctr := (runMajorMode dir4bTG U mode fix7bDetachedCycleState).allocCtr
+    change (if 0 ≤ 2 * N then if 0 % 2 = 0 then fix7bDetachedCycleState else fix7bAcyclicAllocState
+            else if 0 = 2 * N + 1 then fix7bEmptyState ctr
+            else if 0 = 2 * N + 2 then fix7bEmptyAcyclicState ctr
+            else if (0 - (2 * N + 1)) % 2 = 0 then fix7bEmptyState 0 else fix7bEmptyAcyclicState 0) =
+      fix7bDetachedCycleState
+    simp
+  have hstate_after : trYes.state (2 * N + 1) = runMajorMode dir4bTG U mode fix7bDetachedCycleState := by
+    let ctr := (runMajorMode dir4bTG U mode fix7bDetachedCycleState).allocCtr
+    have hgt : ¬ (2 * N + 1 ≤ 2 * N) := by omega
+    change (if 2 * N + 1 ≤ 2 * N then if (2 * N + 1) % 2 = 0 then fix7bDetachedCycleState else fix7bAcyclicAllocState
+            else if 2 * N + 1 = 2 * N + 1 then fix7bEmptyState ctr
+            else if 2 * N + 1 = 2 * N + 2 then fix7bEmptyAcyclicState ctr
+            else if (2 * N + 1 - (2 * N + 1)) % 2 = 0 then fix7bEmptyState 0 else fix7bEmptyAcyclicState 0) =
+      runMajorMode dir4bTG U mode fix7bDetachedCycleState
+    simp only [hgt, ite_false, ite_true]
+    exact (fix7bDetachedCycleState_major_eq_empty U mode).symm
+  have hrec := runMajorMode_reclaims_all U mode fix7bDetachedCycleState_wf
+  have hvf := runMajorMode_verify_full_rescan_zero U mode fix7bDetachedCycleState_wf
+  refine ⟨fun _ => rfl, hno_F2W, hno_leak, fun _ => rfl, hunbounded_bytes, hF2_yes, hmaj_yes,
+    ?_, ?_, ?_⟩
+  · rw [hstate0, hstate_after]; exact hrec.2.2
+  · rw [hstate_after]; exact hrec.2.1
+  · rw [hstate_after]; exact hvf
+
+/-! ### 5.14.4 Quiescent Zero-Allocation Boundary Theorem (Sharpness Without Background Timers) -/
+
+/-- Exact no-spontaneous-GC discipline (no wall-clock background timer):
+    - `MajorGC` executes at step `t` ONLY if `pending = .major` or `isExplicitMajor t = true`;
+    - `pending` can transition from `.none` to `.major` at `t + 1` ONLY if an allocation occurred
+      (`allocBytes t ≥ 1`) or `isExplicitMajor t = true`. -/
+structure NoBackgroundTimerDiscipline {TG : TypeGraph} (tr : TotalAllocBackstopTrace TG) : Prop where
+  no_spontaneous_major : ∀ t, tr.isMajor t = true →
+    (tr.gate t).pending = .major ∨ tr.isExplicitMajor t = true
+  no_spontaneous_latch : ∀ t, (tr.gate t).pending = .none →
+    tr.allocBytes t = 0 → tr.isExplicitMajor t = false →
+    (tr.gate (t + 1)).pending = .none
+
+/-- Concrete quiescent zero-allocation trace over `dir4bTG` for ANY `B_bytes ≥ 1`:
+    starts at `fix7bDetachedCycleState` (`U(σ_0) = {0} ≠ ∅`, `totalAllocBytes = 0 < B_bytes`),
+    executes only 0-byte non-allocating steps (`storeMoveNullOrOOB Val.null`), `0` explicit GC calls,
+    and `0` background timers. -/
+def quiescentZeroAllocTrace (B_bytes : Nat) (hB : B_bytes ≥ 1) :
+    TotalAllocBackstopTrace dir4bTG where
+  state := fun _ => fix7bDetachedCycleState
+  wf := fun _ => fix7bDetachedCycleState_wf
+  B_bytes := B_bytes
+  B_bytes_pos := hB
+  maxDeferSteps := 0
+  totalAllocBytes := fun _ => 0
+  allocBytes := fun _ => 0
+  isCycAlloc := fun _ => false
+  isAcyclicAlloc := fun _ => false
+  isMajor := fun _ => false
+  isMinor := fun _ => false
+  isPollIfPending := fun _ => false
+  isExplicitMajor := fun _ => false
+  gate := fun _ => ⟨0, 0, false, .none⟩
+  flushPoint := fun _ => true
+  step_minor := fun _ h => by cases h
+  step_major := fun _ h => by cases h
+  step_mutator := fun _ _ _ =>
+    ValidProgramStepNonGC.storeMoveNullOrOOB (y := Val.null) (fun _ h => by cases h)
+  alloc_disjoint := fun _ ⟨h, _⟩ => by cases h
+  alloc_zero_on_gc := fun _ h => by rcases h with h | h <;> cases h
+  alloc_bytes_pos_iff := fun _ => by simp
+  totalAllocBytes_reset_major := fun _ h => by cases h
+  totalAllocBytes_reset_W_empty := fun _ _ _ => rfl
+  totalAllocBytes_step_W_nonempty := fun _ _ _ _ => rfl
+  backstop_threshold_latches := fun _ _ h => by omega
+  poll_if_pending_flushes_major := fun _ h => by cases h
+  explicit_major_executes := fun _ h => by cases h
+  pending_major_sticky := fun _ h => by cases h
+  pending_major_flushes := fun _ h => by cases h
+  bounded_deferral_flush := fun _ h => by cases h
+
+/-- **Quiescent Zero-Allocation Boundary Theorem (`quiescent_zero_alloc_no_timer_boundary`)**
+    (Sharpness of `FairF2_total_alloc` without wall-clock background timers — Closing M3 & Q3):
+    1. **General trace sharpness**: Under `NoBackgroundTimerDiscipline`, if at `t0` a trace has
+       `totalAllocBytes t0 < tr.B_bytes`, `(tr.gate t0).pending = .none`, and across a quiescent
+       suffix `∀ t ≥ t0, allocBytes t = 0 ∧ isExplicitMajor t = false ∧ W(state t) ≠ ∅`, then for
+       EVERY `t ≥ t0`, `totalAllocBytes t = totalAllocBytes t0 < tr.B_bytes`, `(tr.gate t).pending = .none`,
+       and `tr.isMajor t = false` (zero automatic Major GCs ever fire without allocations or explicit calls!);
+    2. **Concrete detached-cycle witness & deterministic recovery**: For ANY `B_bytes ≥ 1`,
+       ANY admissible `U : SurvivorOperator dir4bTG`, and ANY `mode : DfsFvsMajorMode`:
+       - `trQ := quiescentZeroAllocTrace B_bytes hB` satisfies `NoBackgroundTimerDiscipline`,
+       - `0` bytes are ever allocated (`∀ t, trQ.allocBytes t = 0`),
+       - `∀ t, trQ.totalAllocBytes t = 0 ∧ trQ.totalAllocBytes t < B_bytes`,
+       - `∀ t, trQ.isMajor t = false`,
+       - `¬ FairF2_total_alloc trQ 0` (exact sharpness of `FairF2_total_alloc`!),
+       - `∀ t, 0 ∈ (trQ.state t).liveIds ∧ SafeState.Unreachable dir4bTG (trQ.state t) 0`
+         (`U(σ_0) = {0}` remains uncollected throughout quiescence!),
+       - AND deterministic recovery holds upon explicit `gc_collect()` / `exit_cleanup`
+         (`runMajorMode dir4bTG U mode fix7bDetachedCycleState` achieves `0 ∉ liveIds`, `U = ∅`,
+         `verifyFullRescanGammaCount = 0`), OR upon the next allocation batch crossing `B_bytes`
+         (by `pureAcyclicServiceStream_satisfies_total_alloc_not_F2_W`). -/
+theorem quiescent_zero_alloc_no_timer_boundary :
+    -- (1) General trace-level sharpness under `NoBackgroundTimerDiscipline`
+    (∀ {TG : TypeGraph} (tr : TotalAllocBackstopTrace TG)
+      (_hnoTimer : NoBackgroundTimerDiscipline tr) (t0 : Nat),
+      tr.totalAllocBytes t0 < tr.B_bytes →
+      (tr.gate t0).pending = .none →
+      (∀ t ≥ t0, tr.allocBytes t = 0 ∧ tr.isExplicitMajor t = false ∧
+        ((tr.state t).sNew ≠ [] ∨ (tr.state t).sOld ≠ [])) →
+      ∀ t ≥ t0,
+        tr.totalAllocBytes t = tr.totalAllocBytes t0 ∧
+        tr.totalAllocBytes t < tr.B_bytes ∧
+        (tr.gate t).pending = .none ∧
+        tr.isMajor t = false) ∧
+    -- (2) Concrete detached-cycle counterexample + deterministic explicit/exit recovery
+    (∀ (B_bytes : Nat) (hB : B_bytes ≥ 1)
+      (U : SurvivorOperator dir4bTG) (mode : DfsFvsMajorMode),
+      let trQ := quiescentZeroAllocTrace B_bytes hB
+      NoBackgroundTimerDiscipline trQ ∧
+      (∀ t, trQ.allocBytes t = 0) ∧
+      (∀ t, trQ.totalAllocBytes t = 0 ∧ trQ.totalAllocBytes t < B_bytes) ∧
+      (∀ t, trQ.isMajor t = false) ∧
+      (¬ FairF2_total_alloc trQ 0) ∧
+      (∀ t, 0 ∈ (trQ.state t).liveIds ∧ SafeState.Unreachable dir4bTG (trQ.state t) 0) ∧
+      (let σ_clean := runMajorMode dir4bTG U mode (trQ.state 0)
+       WF dir4bTG σ_clean ∧
+       0 ∉ σ_clean.liveIds ∧
+       (∀ o, ¬ SafeState.Unreachable dir4bTG σ_clean o) ∧
+       verifyFullRescanGammaCount dir4bTG σ_clean = 0)) := by
+  constructor
+  · intro TG tr hnoTimer t0 hlt0 hpend0 hquiesc
+    have hind : ∀ d,
+        tr.totalAllocBytes (t0 + d) = tr.totalAllocBytes t0 ∧
+        (tr.gate (t0 + d)).pending = .none ∧
+        tr.isMajor (t0 + d) = false := by
+      intro d
+      induction d with
+      | zero =>
+        have hmaj0 : tr.isMajor t0 = false :=
+          Bool.eq_false_iff.mpr fun hm => by
+            rcases hnoTimer.no_spontaneous_major t0 hm with hp | hexp
+            · rw [hpend0] at hp; cases hp
+            · have hf := (hquiesc t0 (Nat.le_refl _)).2.1
+              rw [hf] at hexp; cases hexp
+        exact ⟨by simp, by simpa using hpend0, by simpa using hmaj0⟩
+      | succ d ih =>
+        obtain ⟨hbytes_d, hpend_d, hmaj_d⟩ := ih
+        have hqd := hquiesc (t0 + d) (by omega)
+        have hqs := hquiesc (t0 + d + 1) (by omega)
+        have heq : t0 + (d + 1) = t0 + d + 1 := by omega
+        rw [heq]
+        have hbytes_s : tr.totalAllocBytes (t0 + d + 1) = tr.totalAllocBytes t0 := by
+          rw [tr.totalAllocBytes_step_W_nonempty (t0 + d) hmaj_d hqd.2.2 hqs.2.2,
+            hbytes_d, hqd.1, Nat.add_zero]
+        have hpend_s : (tr.gate (t0 + d + 1)).pending = .none :=
+          hnoTimer.no_spontaneous_latch (t0 + d) hpend_d hqd.1 hqd.2.1
+        have hmaj_s : tr.isMajor (t0 + d + 1) = false :=
+          Bool.eq_false_iff.mpr fun hm => by
+            rcases hnoTimer.no_spontaneous_major (t0 + d + 1) hm with hp | hexp
+            · rw [hpend_s] at hp; cases hp
+            · rw [hqs.2.1] at hexp; cases hexp
+        exact ⟨hbytes_s, hpend_s, hmaj_s⟩
+    intro t ht
+    have h := hind (t - t0)
+    have heq : t0 + (t - t0) = t := by omega
+    rw [heq] at h
+    exact ⟨h.1, h.1 ▸ hlt0, h.2.1, h.2.2⟩
+  · intro B_bytes hB U mode
+    let trQ := quiescentZeroAllocTrace B_bytes hB
+    have hnoT : NoBackgroundTimerDiscipline trQ :=
+      ⟨(fun _ h => by cases h), fun _ _ _ _ => rfl⟩
+    have hnotF2 : ¬ FairF2_total_alloc trQ 0 := by
+      intro hF2
+      have hall : ∀ m, trQ.isMajor (0 + m) = false ∧
+          ((trQ.state (0 + m)).sNew ≠ [] ∨ (trQ.state (0 + m)).sOld ≠ []) :=
+        fun _ => ⟨rfl, Or.inr (by simp [trQ, quiescentZeroAllocTrace, fix7bDetachedCycleState])⟩
+      rcases hF2 0 (Nat.le_refl 0) hall with ⟨m, hbytes⟩ | ⟨_, hpoll, _, _⟩ | ⟨_, hexp, _⟩
+      · have hzero : ∀ k, cumAllocBytes trQ 0 k = 0 := by
+          intro k
+          induction k with
+          | zero => rfl
+          | succ k ih =>
+            change cumAllocBytes trQ 0 k + trQ.allocBytes (0 + k) = 0
+            rw [ih]
+            rfl
+        rw [hzero m] at hbytes
+        have hB' : trQ.B_bytes = B_bytes := rfl
+        omega
+      · cases hpoll
+      · cases hexp
+    have hrec := runMajorMode_reclaims_all U mode fix7bDetachedCycleState_wf
+    have hvf := runMajorMode_verify_full_rescan_zero U mode fix7bDetachedCycleState_wf
+    exact ⟨hnoT, fun _ => rfl, fun _ => ⟨rfl, by change 0 < B_bytes; omega⟩, fun _ => rfl, hnotF2,
+      fun _ => ⟨by change 0 ∈ fix7bDetachedCycleState.liveIds; decide,
+                (fix7bDetachedCycleState_unreach_iff 0).mpr rfl⟩,
+      hrec.1, hrec.2.2 0 ((fix7bDetachedCycleState_unreach_iff 0).mpr rfl), hrec.2.1, hvf⟩
+
+end StageFix7BTotalAllocBackstop
+
 end SSCC

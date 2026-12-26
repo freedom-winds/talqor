@@ -177,6 +177,9 @@ Options for build:
   --sscc-minor-backoff      Opt-in SSCC scheduling ablation: enable Minor empty-collection backoff (default: off)
   --gc-budget-objects=<N>   Unified fixed memory-budget trigger: cycle-capable objects allocated (default: 0 = off)
   --gc-budget-bytes=<N>     Unified fixed memory-budget trigger: cycle-capable bytes allocated (default: 0 = off)
+  --sscc-total-alloc-backstop=<bytes>
+                            Orthogonal SSCC total-allocated-bytes backstop (e.g. 4194304, 4MiB; default: 0 = off)
+  --no-low-verifier         Ablation (Experiment B only): skip LowVerifier proof checks (default: verifier ON)
   --sscc-cascade=<dirty-seed|full-drain|wide-dirty-seed|narrow-casc>
                             SSCC Major GC cascade mode: narrow P_casc+ dirty-seed (default), full-drain, wide P_r, or narrow P_casc
   --sscc-diag-cycles        Opt-in SSCC mode: emit witness-site diagnostics when cycles are collected
@@ -419,6 +422,7 @@ fn cmd_build(args: &[String]) {
         process::exit(1);
     }
     let object_time = object_start.elapsed();
+    let stage_timings = talqor::snapshot_last_compile_timings();
     let object_bytes = fs::metadata(&obj_path).map(|meta| meta.len()).unwrap_or(0);
 
     // Step 2: Link with system linker to produce executable
@@ -437,6 +441,15 @@ fn cmd_build(args: &[String]) {
     let executable_bytes = fs::metadata(&exe_path).map(|meta| meta.len()).unwrap_or(0);
 
     if options.print_timings {
+        eprintln!(
+            "timing: low_prepare {:.3} ms | low_verifier {:.3} ms | acyclic_witness {:.3} ms | type_scc {:.3} ms (call1 {:.3} ms, call2 {:.3} ms)",
+            stage_timings.low_prepare_ms(),
+            stage_timings.low_verifier_ms(),
+            stage_timings.acyclic_witness_ms(),
+            stage_timings.type_scc_ms(),
+            stage_timings.verify_persistent_ir.total_ms(),
+            stage_timings.codegen.total_ms(),
+        );
         eprintln!(
             "timing: AOT object {:.3} ms | link {:.3} ms | object {} bytes | executable {} bytes | backend {}{}",
             object_time.as_secs_f64() * 1000.0,
@@ -457,12 +470,22 @@ fn cmd_build(args: &[String]) {
                 "executable_bytes": executable_bytes,
                 "object_ms": object_time.as_secs_f64() * 1000.0,
                 "link_ms": link_time.as_secs_f64() * 1000.0,
+                "parse_hir_ms": stage_timings.parse_hir_ms(),
+                "mir_build_ms": stage_timings.mir_build_ms(),
+                "mir_optimize_ms": stage_timings.mir_optimize_ms(),
+                "low_prepare_ms": stage_timings.low_prepare_ms(),
+                "low_verifier_ms": stage_timings.low_verifier_ms(),
+                "acyclic_witness_ms": stage_timings.acyclic_witness_ms(),
+                "type_scc_ms": stage_timings.type_scc_ms(),
+                "verify_persistent_ir_low_prepare": stage_timings.verify_persistent_ir.to_json(),
+                "codegen_low_prepare": stage_timings.codegen.to_json(),
                 "optimize": {
                     "opt_level": options.optimize.opt_level.as_str(),
                     "enable_mid_opt": options.optimize.enable_mid_opt,
                     "enable_ownership_opt": options.optimize.enable_ownership_opt,
                     "enable_sscc_elision": options.optimize.enable_sscc_elision,
                     "sscc_elision_mode": options.optimize.effective_sscc_elision_mode().as_cli_value(),
+                    "skip_low_verifier": options.optimize.skip_low_verifier,
                 },
                 "runtime": {
                     "cycle_collector": options.runtime.cycle_collector.as_cli_value(),
@@ -476,6 +499,9 @@ fn cmd_build(args: &[String]) {
                     "sscc_major_budget": options.runtime.sscc_major_budget.as_cli_value(),
                     "sscc_major_fixed_interval": options.runtime.sscc_major_fixed_interval,
                     "sscc_minor_backoff": options.runtime.sscc_minor_backoff,
+                    "gc_budget_objects": options.runtime.gc_budget_objects,
+                    "gc_budget_bytes": options.runtime.gc_budget_bytes,
+                    "sscc_total_alloc_backstop_bytes": options.runtime.sscc_total_alloc_backstop_bytes,
                     "sscc_diag_cycles": options.runtime.sscc_diag_cycles,
                     "sscc_unsafe_hazard": options.runtime.sscc_unsafe_hazard.map(|h| h.as_cli_value()),
                     "sscc_hazard_shadow": options.sscc_hazard_shadow,
@@ -691,6 +717,21 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         return true;
     }
 
+    if let Some(value) = arg.strip_prefix("--sscc-total-alloc-backstop=") {
+        options.runtime.sscc_total_alloc_backstop_bytes =
+            match talqor::runtime::parse_byte_size_spec(value) {
+                Some(n) => n,
+                None => {
+                    eprintln!(
+                        "error: invalid --sscc-total-alloc-backstop '{}' (expected non-negative byte count or KiB/MiB/GiB suffix)",
+                        value
+                    );
+                    process::exit(1);
+                }
+            };
+        return true;
+    }
+
     if let Some(value) = arg.strip_prefix("--sscc-cascade=") {
         options.runtime.sscc_cascade = match talqor::SsccCascadeMode::from_cli_value(value) {
             Some(mode) => mode,
@@ -827,6 +868,10 @@ fn apply_compile_flag(arg: &str, options: &mut talqor::CompilationOptions) -> bo
         }
         "--sscc-hazard-shadow" => {
             options.sscc_hazard_shadow = true;
+            true
+        }
+        "--no-low-verifier" => {
+            options.optimize.skip_low_verifier = true;
             true
         }
         "--no-scalar-ssa" => {
@@ -1299,6 +1344,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
     let sscc_minor_backoff = options.runtime.sscc_minor_backoff_abi_i64();
     let gc_budget_objects = options.runtime.gc_budget_objects_abi_i64();
     let gc_budget_bytes = options.runtime.gc_budget_bytes_abi_i64();
+    let sscc_total_alloc_backstop = options.runtime.sscc_total_alloc_backstop_bytes_abi_i64();
     let sscc_cascade = options.runtime.sscc_cascade_abi_i64();
     let sscc_unsafe_hazard = options.runtime.sscc_unsafe_hazard_abi_i64();
     let site_profile_decl = if options.sscc_site_profile.is_some() {
@@ -1323,6 +1369,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20   fn talqor_rt_configure_sscc_ext(compress_fvs: i64, adj_mode: i64);\n\
              \x20   fn talqor_rt_configure_sscc_schedule(major_budget_mode: i64, fixed_alloc_interval: i64, minor_backoff: i64);\n\
              \x20   fn talqor_rt_configure_gc_budget(budget_objects: i64, budget_bytes: i64, sscc_cascade_mode: i64);\n\
+             \x20   fn talqor_rt_configure_sscc_total_alloc_backstop(backstop_bytes: i64);\n\
              \x20   fn talqor_rt_configure_sscc_hazard(unsafe_hazard: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
              \x20   fn talqor_rt_finalize();\n\
@@ -1339,6 +1386,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20       talqor_rt_configure_sscc_ext({sscc_fvs}, {gc_adj});\n\
              \x20       talqor_rt_configure_sscc_schedule({sscc_major_budget}, {sscc_major_fixed}, {sscc_minor_backoff});\n\
              \x20       talqor_rt_configure_gc_budget({gc_budget_objects}, {gc_budget_bytes}, {sscc_cascade});\n\
+             \x20       talqor_rt_configure_sscc_total_alloc_backstop({sscc_total_alloc_backstop});\n\
              \x20       talqor_rt_configure_sscc_hazard({sscc_unsafe_hazard});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       talqor_runtime_counters_reset();\n\
@@ -1359,6 +1407,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20   fn talqor_rt_configure_sscc_ext(compress_fvs: i64, adj_mode: i64);\n\
              \x20   fn talqor_rt_configure_sscc_schedule(major_budget_mode: i64, fixed_alloc_interval: i64, minor_backoff: i64);\n\
              \x20   fn talqor_rt_configure_gc_budget(budget_objects: i64, budget_bytes: i64, sscc_cascade_mode: i64);\n\
+             \x20   fn talqor_rt_configure_sscc_total_alloc_backstop(backstop_bytes: i64);\n\
              \x20   fn talqor_rt_configure_sscc_hazard(unsafe_hazard: i64);\n\
              \x20   fn talqor_rt_apply_env_overrides();\n\
              \x20   fn talqor_rt_finalize();\n\
@@ -1372,6 +1421,7 @@ fn aot_wrapper_source(options: &talqor::CompilationOptions) -> String {
              \x20       talqor_rt_configure_sscc_ext({sscc_fvs}, {gc_adj});\n\
              \x20       talqor_rt_configure_sscc_schedule({sscc_major_budget}, {sscc_major_fixed}, {sscc_minor_backoff});\n\
              \x20       talqor_rt_configure_gc_budget({gc_budget_objects}, {gc_budget_bytes}, {sscc_cascade});\n\
+             \x20       talqor_rt_configure_sscc_total_alloc_backstop({sscc_total_alloc_backstop});\n\
              \x20       talqor_rt_configure_sscc_hazard({sscc_unsafe_hazard});\n\
              \x20       talqor_rt_apply_env_overrides();\n\
              \x20       __talqor_main();\n\
@@ -1896,5 +1946,33 @@ mod runtime_lto_tests {
         assert!(apply_compile_flag("--sscc-unsafe-hazard=none", &mut f5_opts));
         assert_eq!(f5_opts.runtime.sscc_unsafe_hazard, None);
         assert!(aot_wrapper_source(&f5_opts).contains("talqor_rt_configure_sscc_hazard(0);"));
+
+        // Stage Fix-7B CLI flags: --sscc-total-alloc-backstop=<bytes> & --no-low-verifier.
+        let mut f7_opts = talqor::CompilationOptions::build_defaults();
+        assert_eq!(f7_opts.runtime.sscc_total_alloc_backstop_bytes, 0);
+        assert!(!f7_opts.optimize.skip_low_verifier);
+        assert!(!f7_opts.codegen_runtime_config().skip_low_verifier);
+        assert!(aot_wrapper_source(&f7_opts)
+            .contains("talqor_rt_configure_sscc_total_alloc_backstop(0);"));
+
+        assert!(apply_compile_flag("--sscc-total-alloc-backstop=4MiB", &mut f7_opts));
+        assert_eq!(f7_opts.runtime.sscc_total_alloc_backstop_bytes, 4 * 1024 * 1024);
+        assert!(aot_wrapper_source(&f7_opts)
+            .contains("talqor_rt_configure_sscc_total_alloc_backstop(4194304);"));
+
+        assert!(apply_compile_flag("--sscc-total-alloc-backstop=262144", &mut f7_opts));
+        assert_eq!(f7_opts.runtime.sscc_total_alloc_backstop_bytes, 262144);
+        f7_opts.runtime_counters = talqor::RuntimeCountersOutput::Json;
+        let f7_cnt_wrapper = aot_wrapper_source(&f7_opts);
+        assert!(f7_cnt_wrapper
+            .contains("talqor_rt_configure_sscc_total_alloc_backstop(262144);"));
+        assert!(
+            f7_cnt_wrapper.rfind("talqor_rt_configure_sscc_total_alloc_backstop(262144);")
+                < f7_cnt_wrapper.rfind("talqor_rt_apply_env_overrides();")
+        );
+
+        assert!(apply_compile_flag("--no-low-verifier", &mut f7_opts));
+        assert!(f7_opts.optimize.skip_low_verifier);
+        assert!(f7_opts.codegen_runtime_config().skip_low_verifier);
     }
 }

@@ -996,6 +996,9 @@ fn tensor_to_core(tensor_ptr: i64) -> Result<TensorCore, String> {
 }
 
 fn allocate_storage(backend: i64, device: i64, data: Vec<f64>) -> i64 {
+    let storage_bytes = std::mem::size_of::<TalqorTensorStorage>()
+        .saturating_add(data.capacity().saturating_mul(std::mem::size_of::<f64>()));
+    super::note_sscc_total_alloc_bytes(storage_bytes);
     let storage = Box::new(TalqorTensorStorage {
         ref_count: 1,
         backend,
@@ -1016,6 +1019,13 @@ fn new_tensor_with_storage(
     requires_grad: bool,
     grad_fn: TensorGradFn,
 ) -> i64 {
+    let tensor_bytes = std::mem::size_of::<TalqorTensor>().saturating_add(
+        shape
+            .capacity()
+            .saturating_add(stride.capacity())
+            .saturating_mul(std::mem::size_of::<i64>()),
+    );
+    super::note_sscc_total_alloc_bytes(tensor_bytes);
     retain_grad_parents(&grad_fn);
     let tensor = Box::new(TalqorTensor {
         ref_count: 1,
@@ -1032,7 +1042,9 @@ fn new_tensor_with_storage(
         grad_fn,
         version_counter: 0,
     });
-    Box::into_raw(tensor) as i64
+    let raw = Box::into_raw(tensor) as i64;
+    super::maybe_flush_backstop_gc();
+    raw
 }
 
 fn new_tensor_from_core(

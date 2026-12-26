@@ -1,0 +1,212 @@
+// Talqor Scale Benchmark: Long-Running Acyclic Allocation Service (Stage Fix-7B Exp A).
+// Models a long-running service that detaches cyclic session rings (W != empty,
+// U(sigma) holds real cyclic garbage totaling < 4 MiB cycle-capable bytes across all
+// epochs) and then processes a long stream of strictly acyclic requests (ResponseDto +
+// list[int] + str; strictly 0 cycle-capable allocations).
+//
+// CLI args (via bench/scale/talqor/harness.tq):
+//   1: samples             (default 1)
+//   2: warmup              (default 0)
+//   3: epochs              (default 8; 8 * 8192 * 48 B = 3.00 MiB < 4 MiB unified budget)
+//   4: cyc_nodes_per_epoch (default 8192; 384 KiB doubly-linked ring per epoch)
+//   5: acyc_reqs_per_epoch (default 8192; ~18 MiB/epoch, ~144 MiB total acyclic traffic)
+//   6: payload_ints        (default 256; 2048 B list[int] + DTO + str per request)
+//   7: boundary_gc_stride  (default 0 = disabled; K > 0 = boundary check every K reqs)
+//   8: boundary_mode       (default 1 = gc_collect_if_pending(); 2 = explicit gc_collect())
+//   9: emit_epoch_marks    (default 1 = print EPOCH_DETACH/BOUNDARY_RECLAIM; 0 = silent)
+from time import now_ns
+from harness import arg_or_default, report_phase_sample, report_result
+
+class SessionNode {
+    id: int
+    next: SessionNode? = none
+    peer: SessionNode? = none
+
+    fn _init(id: int) {
+        self.id = id
+        self.next = none
+        self.peer = none
+    }
+}
+
+// Strictly acyclic DTO: scalar + str + list[int] only (META_MAY_CYCLE == 0).
+class ResponseDto {
+    req_id: int
+    score: int
+    label: str
+    payload: list[int]
+
+    fn _init(req_id: int, score: int, label: str, payload: list[int]) {
+        self.req_id = req_id
+        self.score = score
+        self.label = label
+        self.payload = payload
+    }
+}
+
+// Builds a closed doubly-linked ring of `count` SessionNodes (48 B each).
+// Every node has internal rc >= 2 so dropping the sole returned root leaves
+// 100% of nodes as unreachable cyclic garbage (0 freed by plain ARC).
+fn build_session_ring(count: int, seed_base: int) -> SessionNode {
+    let head = SessionNode(seed_base)
+    let prev = head
+    let i = 1
+    while i < count {
+        let cur = SessionNode(seed_base + i)
+        prev.next = cur
+        cur.peer = prev
+        prev = cur
+        i += 1
+    }
+    prev.next = head
+    head.peer = prev
+    return head
+}
+
+fn verify_ring_checksum(head: SessionNode, count: int) -> int {
+    let cur: SessionNode? = head
+    let total = 0
+    let i = 0
+    while i < count {
+        if cur == none {
+            giveup "Broken ring in long_running_acyclic_service"
+        }
+        total += cur.id
+        cur = cur.next
+        i += 1
+    }
+    if cur == none || cur.id != head.id {
+        giveup "Ring failed to close in long_running_acyclic_service"
+    }
+    return total
+}
+
+// Allocates, verifies, and deterministically detaches the session ring on return
+// (zero live root remains on the caller's stack frame during acyclic request traffic).
+fn build_and_detach_session_ring(cyc_nodes: int, seed_base: int) -> int {
+    let expected_ring = cyc_nodes * seed_base + (cyc_nodes * (cyc_nodes - 1)) / 2
+    let head = build_session_ring(cyc_nodes, seed_base)
+    let got_ring = verify_ring_checksum(head, cyc_nodes)
+    if got_ring != expected_ring {
+        giveup "Session ring checksum mismatch in long_running_acyclic_service"
+    }
+    return got_ring & 1073741823
+}
+
+// Strictly acyclic request handler: ZERO dicts, tuples, closures, `any`, or iterators.
+fn handle_acyclic_request(req_id: int, payload_ints: int) -> int {
+    let buf: list[int] = [0; payload_ints]
+    let acc = req_id
+    let j = 0
+    while j < payload_ints {
+        let v = (req_id + j * 13) & 1023
+        buf[j] = v
+        acc += v
+        j += 4
+    }
+    let label = "req-" + str(req_id & 65535)
+    let dto = ResponseDto(req_id, acc, label, buf)
+    return dto.score + str_byte_len(dto.label) + len(dto.payload)
+}
+
+fn run_service(
+    epochs: int,
+    cyc_nodes: int,
+    acyc_reqs: int,
+    payload_ints: int,
+    boundary_gc_stride: int,
+    boundary_mode: int,
+    emit_epoch_marks: bool,
+) -> int {
+    let total_checksum = 0
+    let t_service_start = now_ns()
+    let e = 0
+    while e < epochs {
+        let seed_base = e * 1000000 + 1
+        let ring_chk = build_and_detach_session_ring(cyc_nodes, seed_base)
+        let t_detach = now_ns()
+        total_checksum = (total_checksum + ring_chk) & 1073741823
+        if emit_epoch_marks {
+            print("EPOCH_DETACH", e, t_detach - t_service_start, cyc_nodes)
+        }
+
+        let r = 0
+        while r < acyc_reqs {
+            let req_id = e * acyc_reqs + r
+            total_checksum = (total_checksum + handle_acyclic_request(req_id, payload_ints)) & 1073741823
+            if boundary_gc_stride > 0 && ((r + 1) % boundary_gc_stride) == 0 {
+                let recl = 0
+                if boundary_mode == 2 {
+                    recl = gc_collect()
+                } else {
+                    recl = gc_collect_if_pending()
+                }
+                if emit_epoch_marks && recl > 0 {
+                    print("BOUNDARY_RECLAIM", e, r + 1, now_ns() - t_service_start, recl)
+                }
+            }
+            r += 1
+        }
+        e += 1
+    }
+    return total_checksum
+}
+
+fn run_main() {
+    let samples = arg_or_default(1, 1)
+    let warmup = arg_or_default(2, 0)
+    let epochs = arg_or_default(3, 8)
+    let cyc_nodes = arg_or_default(4, 8192)
+    let acyc_reqs = arg_or_default(5, 8192)
+    let payload_ints = arg_or_default(6, 256)
+    let boundary_gc_stride = arg_or_default(7, 0)
+    let boundary_mode = arg_or_default(8, 1)
+    let emit_marks_int = arg_or_default(9, 1)
+    let emit_marks = emit_marks_int != 0
+
+    if epochs < 1 {
+        epochs = 1
+    }
+    if cyc_nodes < 2 {
+        cyc_nodes = 2
+    }
+    if acyc_reqs < 1 {
+        acyc_reqs = 1
+    }
+    if payload_ints < 4 {
+        payload_ints = 4
+    }
+
+    let ref_chk = -1
+    let w = 0
+    while w < warmup {
+        let chk = run_service(epochs, cyc_nodes, acyc_reqs, payload_ints, boundary_gc_stride, boundary_mode, false)
+        if ref_chk < 0 {
+            ref_chk = chk
+        } elif chk != ref_chk {
+            giveup "Warmup checksum mismatch in long_running_acyclic_service"
+        }
+        w += 1
+    }
+
+    let s = 0
+    while s < samples {
+        let t0 = now_ns()
+        let chk = run_service(epochs, cyc_nodes, acyc_reqs, payload_ints, boundary_gc_stride, boundary_mode, emit_marks)
+        let t1 = now_ns()
+        let tail_reclaimed = gc_collect()
+        let t2 = now_ns()
+        if ref_chk < 0 {
+            ref_chk = chk
+        } elif chk != ref_chk {
+            giveup "Sample checksum mismatch in long_running_acyclic_service"
+        }
+        print("CHECKSUM", chk)
+        print("TAIL_EXIT_RECLAIMED", tail_reclaimed)
+        report_phase_sample(0, t1 - t0, t2 - t1)
+        s += 1
+    }
+    report_result(samples, epochs * cyc_nodes, epochs * acyc_reqs)
+}
+
+run_main()

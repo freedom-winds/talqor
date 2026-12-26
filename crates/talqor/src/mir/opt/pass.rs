@@ -94,6 +94,8 @@ pub struct OptimizeOptions {
     pub enable_ownership_opt: bool,
     pub enable_sscc_elision: bool,
     pub sscc_elision_mode: SsccElisionMode,
+    /// Opt-in Experiment B compile-overhead ablation (`--no-low-verifier`, default `false`).
+    pub skip_low_verifier: bool,
 }
 
 impl OptimizeOptions {
@@ -116,7 +118,13 @@ impl OptimizeOptions {
             enable_ownership_opt: true,
             enable_sscc_elision: true,
             sscc_elision_mode: SsccElisionMode::Full,
+            skip_low_verifier: false,
         }
+    }
+
+    pub const fn with_skip_low_verifier(mut self, skip_low_verifier: bool) -> Self {
+        self.skip_low_verifier = skip_low_verifier;
+        self
     }
 
     pub const fn with_stats_mode(mut self, stats_mode: MirStatsMode) -> Self {
@@ -214,6 +222,7 @@ pub struct PassContext {
     pub enable_ownership_opt: bool,
     pub enable_sscc_elision: bool,
     pub sscc_elision_mode: SsccElisionMode,
+    pub skip_low_verifier: bool,
     analysis_manager: AnalysisManager,
     compile_time_diagnostics: Vec<CompileTimeDiagnostic>,
     call_abis: ModuleCallAbiMap,
@@ -235,6 +244,7 @@ impl Clone for PassContext {
             enable_ownership_opt: self.enable_ownership_opt,
             enable_sscc_elision: self.enable_sscc_elision,
             sscc_elision_mode: self.sscc_elision_mode,
+            skip_low_verifier: self.skip_low_verifier,
             analysis_manager: AnalysisManager::new(),
             compile_time_diagnostics: self.compile_time_diagnostics.clone(),
             call_abis: self.call_abis.clone(),
@@ -258,11 +268,17 @@ impl PassContext {
             enable_ownership_opt: true,
             enable_sscc_elision: true,
             sscc_elision_mode: SsccElisionMode::Full,
+            skip_low_verifier: false,
             analysis_manager: AnalysisManager::new(),
             compile_time_diagnostics: Vec::new(),
             call_abis: ModuleCallAbiMap::new(),
             sscc_compile_stats: SsccCompileStats::ZERO,
         }
+    }
+
+    pub const fn with_skip_low_verifier(mut self, skip_low_verifier: bool) -> Self {
+        self.skip_low_verifier = skip_low_verifier;
+        self
     }
 
     pub const fn with_inlining(mut self, enable_inlining: bool) -> Self {

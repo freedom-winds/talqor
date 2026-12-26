@@ -237,7 +237,8 @@ pub fn optimize_module(
         .with_string_builder(options.enable_string_builder)
         .with_mid_opt(options.enable_mid_opt)
         .with_ownership_opt(options.enable_ownership_opt)
-        .with_sscc_elision_mode(options.effective_sscc_elision_mode());
+        .with_sscc_elision_mode(options.effective_sscc_elision_mode())
+        .with_skip_low_verifier(options.skip_low_verifier);
     let pipeline = build_pipeline(options.opt_level);
     let mut pass_reports = Vec::with_capacity(pipeline.len());
     let mut total_time = Duration::ZERO;
@@ -406,7 +407,15 @@ fn verify_persistent_ir(module: &MirModule, ctx: &mut PassContext) -> Result<(),
         collect_all_witness_sites: false,
         attach_bce_proofs: false,
     };
-    let low_mod = crate::mir::low::prepare_low_module(module, call_abis_opt, None, options)?;
+    let (low_mod, timings) = crate::mir::low::prepare_low_module_with_hazards_and_timings(
+        module,
+        call_abis_opt,
+        None,
+        options,
+        crate::mir::low::LowPrepareHazardOptions::default(),
+        ctx.skip_low_verifier,
+    )?;
+    crate::mir::low::record_verify_persistent_ir_timings(timings);
     ctx.record_sscc_compile_stats(low_mod.sscc_compile_stats);
     Ok(())
 }

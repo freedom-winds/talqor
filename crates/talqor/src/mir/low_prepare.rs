@@ -11,7 +11,9 @@
 //! (`LowOp::{StackSlotAddr, ArcRelease, ReleaseStackSlot}`, `LowFunction` sidecar
 //! fields, `LowSignature::{is_sret, sret_byte_size}`, and `pub use low_prepare::*`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
@@ -27,7 +29,7 @@ use crate::mir::low::{
 };
 use crate::mir::mid::{MidEffectId, MidFunction, MidOperandKind, MidValueDefinition, MidValueId};
 use crate::mir::opt::{
-    analyze_and_attach_witnesses_with_hazards, analyze_br_live_root_filtered_releases,
+    analyze_and_attach_witnesses_timed, analyze_br_live_root_filtered_releases,
     audit_function_tcb, compute_type_sccs, BrLiveRootFilterStats, MidBceProof,
     MidBoundsUpperSource, SiteTcbAudit, TypeSccGraph, RULE_BIT_DIFFSCC, RULE_BIT_FRESH,
     RULE_BIT_LEAF, RULE_BIT_UNIQUE,
@@ -215,6 +217,169 @@ pub struct LowPrepareHazardOptions {
     pub sscc_hazard_shadow: bool,
 }
 
+/// Microsecond breakdown of one `prepare_low_module*` invocation (Stage Fix-7B Experiment B).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LowPrepareTimings {
+    pub type_scc_us: u64,
+    pub lower_pre_witness_us: u64,
+    pub acyclic_witness_us: u64,
+    pub low_verify_us: u64,
+    pub br_filter_us: u64,
+    pub total_us: u64,
+}
+
+impl LowPrepareTimings {
+    pub fn total_ms(self) -> f64 {
+        self.total_us as f64 / 1000.0
+    }
+
+    pub fn low_verifier_ms(self) -> f64 {
+        self.low_verify_us as f64 / 1000.0
+    }
+
+    pub fn acyclic_witness_ms(self) -> f64 {
+        self.acyclic_witness_us as f64 / 1000.0
+    }
+
+    pub fn type_scc_ms(self) -> f64 {
+        self.type_scc_us as f64 / 1000.0
+    }
+
+    pub fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "type_scc_us": self.type_scc_us,
+            "lower_pre_witness_us": self.lower_pre_witness_us,
+            "acyclic_witness_us": self.acyclic_witness_us,
+            "low_verify_us": self.low_verify_us,
+            "br_filter_us": self.br_filter_us,
+            "total_us": self.total_us,
+        })
+    }
+}
+
+/// Snapshot of the most recent compilation's front-end, MIR, Call-1 (`verify_persistent_ir`),
+/// and Call-2 (`codegen`) `LowPrepareTimings` for `--timings` and `--build-report-json`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompileStageTimingsSnapshot {
+    pub parse_hir_us: u64,
+    pub mir_build_us: u64,
+    pub mir_optimize_us: u64,
+    pub verify_persistent_ir: LowPrepareTimings,
+    pub codegen: LowPrepareTimings,
+}
+
+impl CompileStageTimingsSnapshot {
+    pub fn total_low_prepare_us(self) -> u64 {
+        self.verify_persistent_ir
+            .total_us
+            .saturating_add(self.codegen.total_us)
+    }
+
+    pub fn total_low_verify_us(self) -> u64 {
+        self.verify_persistent_ir
+            .low_verify_us
+            .saturating_add(self.codegen.low_verify_us)
+    }
+
+    pub fn total_acyclic_witness_us(self) -> u64 {
+        self.verify_persistent_ir
+            .acyclic_witness_us
+            .saturating_add(self.codegen.acyclic_witness_us)
+    }
+
+    pub fn total_type_scc_us(self) -> u64 {
+        self.verify_persistent_ir
+            .type_scc_us
+            .saturating_add(self.codegen.type_scc_us)
+    }
+
+    pub fn parse_hir_ms(self) -> f64 {
+        self.parse_hir_us as f64 / 1000.0
+    }
+
+    pub fn mir_build_ms(self) -> f64 {
+        self.mir_build_us as f64 / 1000.0
+    }
+
+    pub fn mir_optimize_ms(self) -> f64 {
+        self.mir_optimize_us as f64 / 1000.0
+    }
+
+    pub fn low_prepare_ms(self) -> f64 {
+        self.total_low_prepare_us() as f64 / 1000.0
+    }
+
+    pub fn low_verifier_ms(self) -> f64 {
+        self.total_low_verify_us() as f64 / 1000.0
+    }
+
+    pub fn acyclic_witness_ms(self) -> f64 {
+        self.total_acyclic_witness_us() as f64 / 1000.0
+    }
+
+    pub fn type_scc_ms(self) -> f64 {
+        self.total_type_scc_us() as f64 / 1000.0
+    }
+}
+
+std::thread_local! {
+    static LAST_COMPILE_TIMINGS: RefCell<CompileStageTimingsSnapshot> =
+        const { RefCell::new(CompileStageTimingsSnapshot {
+            parse_hir_us: 0,
+            mir_build_us: 0,
+            mir_optimize_us: 0,
+            verify_persistent_ir: LowPrepareTimings {
+                type_scc_us: 0,
+                lower_pre_witness_us: 0,
+                acyclic_witness_us: 0,
+                low_verify_us: 0,
+                br_filter_us: 0,
+                total_us: 0,
+            },
+            codegen: LowPrepareTimings {
+                type_scc_us: 0,
+                lower_pre_witness_us: 0,
+                acyclic_witness_us: 0,
+                low_verify_us: 0,
+                br_filter_us: 0,
+                total_us: 0,
+            },
+        }) };
+}
+
+pub fn reset_last_compile_timings() {
+    let _ = LAST_COMPILE_TIMINGS.try_with(|c| {
+        *c.borrow_mut() = CompileStageTimingsSnapshot::default();
+    });
+}
+
+pub fn record_frontend_timings(parse_hir_us: u64, mir_build_us: u64, mir_optimize_us: u64) {
+    let _ = LAST_COMPILE_TIMINGS.try_with(|c| {
+        let mut s = c.borrow_mut();
+        s.parse_hir_us = parse_hir_us;
+        s.mir_build_us = mir_build_us;
+        s.mir_optimize_us = mir_optimize_us;
+    });
+}
+
+pub fn record_verify_persistent_ir_timings(timings: LowPrepareTimings) {
+    let _ = LAST_COMPILE_TIMINGS.try_with(|c| {
+        c.borrow_mut().verify_persistent_ir = timings;
+    });
+}
+
+pub fn record_codegen_low_prepare_timings(timings: LowPrepareTimings) {
+    let _ = LAST_COMPILE_TIMINGS.try_with(|c| {
+        c.borrow_mut().codegen = timings;
+    });
+}
+
+pub fn snapshot_last_compile_timings() -> CompileStageTimingsSnapshot {
+    LAST_COMPILE_TIMINGS
+        .try_with(|c| *c.borrow())
+        .unwrap_or_default()
+}
+
 /// Lower and verify every function in `source` into a [`LowModule`] without mutating
 /// `source` or global codegen counters (callers such as `prepare_module_for_codegen`
 /// update cumulative counters; `summarize_module_for_codegen` inspects without mutating).
@@ -245,9 +410,36 @@ pub fn prepare_low_module_with_hazards(
     options: LowPrepareOptions,
     hazard_options: LowPrepareHazardOptions,
 ) -> Result<LowModule, String> {
+    let (low_mod, _) = prepare_low_module_with_hazards_and_timings(
+        source,
+        call_abis,
+        bce_proofs,
+        options,
+        hazard_options,
+        false,
+    )?;
+    Ok(low_mod)
+}
+
+/// Timed variant of [`prepare_low_module_with_hazards`] returning [`LowPrepareTimings`]
+/// and supporting the opt-in Experiment B `skip_low_verifier` (`--no-low-verifier`) ablation.
+pub fn prepare_low_module_with_hazards_and_timings(
+    source: &MirModule,
+    call_abis: Option<&ModuleCallAbiMap>,
+    bce_proofs: Option<&BTreeMap<String, Vec<MidBceProof>>>,
+    options: LowPrepareOptions,
+    hazard_options: LowPrepareHazardOptions,
+    skip_low_verifier: bool,
+) -> Result<(LowModule, LowPrepareTimings), String> {
+    let total_t0 = Instant::now();
+    let mut timings = LowPrepareTimings::default();
+
     verify_type_layouts(&source.type_layouts)
         .map_err(|err| format!("LowMIR type layout verification: {err}"))?;
+    let scc_t0 = Instant::now();
     let sccs = compute_type_sccs(&source.type_layouts);
+    timings.type_scc_us = scc_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
     let extern_names: HashSet<&str> = source.externs.iter().map(|e| e.name.as_str()).collect();
     let func_param_tys: HashMap<&str, &[TyKind]> = source
         .functions
@@ -281,7 +473,9 @@ pub fn prepare_low_module_with_hazards(
             fn_bce,
             options,
             hazard_options,
+            skip_low_verifier,
             &mut witness_sites,
+            &mut timings,
         )?;
         sscc_compile_stats.merge(stats);
         functions.push(low);
@@ -303,15 +497,20 @@ pub fn prepare_low_module_with_hazards(
         Vec::new()
     };
 
-    Ok(LowModule {
-        functions,
-        externs: source.externs.clone(),
-        type_layouts: source.type_layouts.clone(),
-        call_abis: call_abis.cloned().unwrap_or_default(),
-        witness_sites,
-        sscc_compile_stats,
-        hazard_site_flags,
-    })
+    timings.total_us = total_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
+    Ok((
+        LowModule {
+            functions,
+            externs: source.externs.clone(),
+            type_layouts: source.type_layouts.clone(),
+            call_abis: call_abis.cloned().unwrap_or_default(),
+            witness_sites,
+            sscc_compile_stats,
+            hazard_site_flags,
+        },
+        timings,
+    ))
 }
 
 /// Apply Joisha ISMM 2007 §3.4 conservative live-root filtering (`--br-live-root-filter`)
@@ -320,16 +519,36 @@ pub fn apply_br_live_root_filter(
     low_mod: &mut LowModule,
     call_abis: Option<&ModuleCallAbiMap>,
 ) -> Result<BrLiveRootFilterStats, String> {
+    let (stats, _, _) = apply_br_live_root_filter_with_options(low_mod, call_abis, false)?;
+    Ok(stats)
+}
+
+/// Timed variant of [`apply_br_live_root_filter`] returning `(stats, br_filter_us, low_verify_us)`.
+pub fn apply_br_live_root_filter_with_options(
+    low_mod: &mut LowModule,
+    call_abis: Option<&ModuleCallAbiMap>,
+    skip_low_verifier: bool,
+) -> Result<(BrLiveRootFilterStats, u64, u64), String> {
     let mut total = BrLiveRootFilterStats::ZERO;
+    let mut filter_us = 0u64;
+    let mut verify_us = 0u64;
     let abis_ref = call_abis.unwrap_or(&low_mod.call_abis);
     for func in &mut low_mod.functions {
+        let f_t0 = Instant::now();
         let (filtered, stats) = analyze_br_live_root_filtered_releases(func, Some(abis_ref));
         func.br_live_root_filtered_releases = filtered;
-        func.verify()
-            .map_err(|err| format!("LowMIR BR live-root filter verification '{}': {err}", func.name))?;
+        filter_us = filter_us.saturating_add(f_t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
+        if !skip_low_verifier {
+            let v_t0 = Instant::now();
+            func.verify().map_err(|err| {
+                format!("LowMIR BR live-root filter verification '{}': {err}", func.name)
+            })?;
+            verify_us =
+                verify_us.saturating_add(v_t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
+        }
         total.merge(stats);
     }
-    Ok(total)
+    Ok((total, filter_us, verify_us))
 }
 
 /// Convenience wrapper running [`prepare_low_module`] followed optionally by [`apply_br_live_root_filter`].
@@ -434,8 +653,11 @@ fn prepare_single_function(
     fn_bce: Option<&[MidBceProof]>,
     options: LowPrepareOptions,
     hazard_options: LowPrepareHazardOptions,
+    skip_low_verifier: bool,
     witness_sites: &mut Vec<LowWitnessSiteDesc>,
+    timings: &mut LowPrepareTimings,
 ) -> Result<(LowFunction, SsccCompileStats), String> {
+    let lower_t0 = Instant::now();
     let (mid, mut low, _) = lower_function_pre_witness(
         orig_func,
         type_layouts,
@@ -447,9 +669,12 @@ fn prepare_single_function(
         fn_bce,
         witness_sites,
     )?;
+    timings.lower_pre_witness_us = timings
+        .lower_pre_witness_us
+        .saturating_add(lower_t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
 
     let prev_proof_count = low.proofs.len();
-    let mut stats = analyze_and_attach_witnesses_with_hazards(
+    let (mut stats, witness_us, attach_verify_us) = analyze_and_attach_witnesses_timed(
         &mut low,
         &mid,
         sccs,
@@ -457,15 +682,22 @@ fn prepare_single_function(
         options.sscc_elision_mode,
         hazard_options.sscc_unsafe_hazard,
         hazard_options.sscc_hazard_shadow,
+        skip_low_verifier,
     )
     .map_err(|err| format!("LowMIR witness analysis '{}': {err}", orig_func.name))?;
+    timings.acyclic_witness_us = timings.acyclic_witness_us.saturating_add(witness_us);
+    timings.low_verify_us = timings.low_verify_us.saturating_add(attach_verify_us);
 
     // `attach_verified_proofs` only runs `low.verify()` when it appends `>= 1` proof;
     // verify explicitly when zero proofs were appended so stack-slot, exit-cleanup, and
-    // effect-chain rewrites are always checked.
-    if low.proofs.len() == prev_proof_count {
+    // effect-chain rewrites are always checked (unless opt-in `--no-low-verifier` ablation).
+    if low.proofs.len() == prev_proof_count && !skip_low_verifier {
+        let verify_t0 = Instant::now();
         low.verify_with_unsafe_hazard(hazard_options.sscc_unsafe_hazard)
             .map_err(|err| format!("LowMIR verification '{}': {err}", orig_func.name))?;
+        timings.low_verify_us = timings
+            .low_verify_us
+            .saturating_add(verify_t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
     }
 
     index_proofs_and_witness_sites(

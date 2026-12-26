@@ -729,6 +729,12 @@ const INTRINSIC_TABLE: &[IntrinsicSpec] = &[
     ),
     // --- cycle collector (ADR 0013 §5.2) ---
     IntrinsicSpec::std("gc_collect", "talqor_gc_collect", &[], R::Int64),
+    IntrinsicSpec::std(
+        "gc_collect_if_pending",
+        "talqor_gc_collect_if_pending",
+        &[],
+        R::Int64,
+    ),
     // --- opt-in SSCC Shadow Graph Oracle debug hooks (Milestone 4.0c) ---
     IntrinsicSpec::std(
         "oracle_bind",

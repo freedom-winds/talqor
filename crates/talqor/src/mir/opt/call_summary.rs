@@ -795,6 +795,7 @@ fn rvalue_field_writes_with_callees(
             "talqor_arc_retain"
             | "talqor_arc_release"
             | "talqor_gc_collect"
+            | "talqor_gc_collect_if_pending"
             | "talqor_raise"
             | "talqor_null_obj_error"
             | "talqor_negative_repeat_error"
@@ -1847,7 +1848,7 @@ fn runtime_call_effects(
         );
     }
 
-    if func == "talqor_gc_collect"
+    if matches!(func, "talqor_gc_collect" | "talqor_gc_collect_if_pending")
         && args.is_empty()
         && *ret_ty == TyKind::Int64
     {

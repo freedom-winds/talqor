@@ -17,6 +17,7 @@
 //!   - `SsccElisionMode::Full` (`--sscc-elision=full`): all 4 rules.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::time::Instant;
 
 use crate::hir::TyKind;
 use crate::mir::low::low_prepare::SsccElisionMode;
@@ -143,23 +144,54 @@ pub fn analyze_and_attach_witnesses(
 ///   `low.hazard_site_flags` (used by `--sscc-hazard-shadow` / `TALQOR_HAZARD_SHADOW_JSON`).
 pub fn analyze_and_attach_witnesses_with_hazards(
     low: &mut LowFunction,
-    _mid: &MidFunction,
+    mid: &MidFunction,
     sccs: &TypeSccGraph,
     call_abis: Option<&ModuleCallAbiMap>,
     mode: SsccElisionMode,
     unsafe_hazard: Option<crate::SsccUnsafeHazard>,
     record_hazard_shadow: bool,
 ) -> Result<SsccCompileStats, String> {
+    let (stats, _, _) = analyze_and_attach_witnesses_timed(
+        low,
+        mid,
+        sccs,
+        call_abis,
+        mode,
+        unsafe_hazard,
+        record_hazard_shadow,
+        false,
+    )?;
+    Ok(stats)
+}
+
+/// Timed variant separating SSCC static witness analysis microseconds from `LowVerifier`
+/// microseconds, with opt-in `skip_low_verifier` (`--no-low-verifier` Experiment B ablation).
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_and_attach_witnesses_timed(
+    low: &mut LowFunction,
+    _mid: &MidFunction,
+    sccs: &TypeSccGraph,
+    call_abis: Option<&ModuleCallAbiMap>,
+    mode: SsccElisionMode,
+    unsafe_hazard: Option<crate::SsccUnsafeHazard>,
+    record_hazard_shadow: bool,
+    skip_low_verifier: bool,
+) -> Result<(SsccCompileStats, u64, u64), String> {
     let mut stats = SsccCompileStats::ZERO;
     if low.blocks.is_empty() {
-        return Ok(stats);
+        return Ok((stats, 0, 0));
     }
 
-    let (predecessors, dominators) = compute_low_cfg_and_dom(low);
+    let analysis_t0 = Instant::now();
+    let emit_proofs = mode.is_enabled();
+    let (predecessors, dominators) = if emit_proofs || record_hazard_shadow {
+        compute_low_cfg_and_dom(low)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut proofs: Vec<LowProof> = Vec::new();
     let mut unsafe_no_self_sites: Vec<(BlockId, usize)> = Vec::new();
     let mut shadow_flags_out: Vec<((BlockId, usize), u64)> = Vec::new();
-    let emit_proofs = mode.is_enabled();
     let mask = if mode.allows_interproc_call_summaries() {
         WitnessAssumptionMask::PRODUCTION
     } else {
@@ -296,11 +328,19 @@ pub fn analyze_and_attach_witnesses_with_hazards(
         }
     }
 
+    let analysis_us = analysis_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let mut verify_us = 0u64;
     if emit_proofs && !proofs.is_empty() {
-        low.attach_verified_proofs_with_unsafe_hazard(proofs, unsafe_hazard)?;
+        if skip_low_verifier {
+            low.attach_proofs_unchecked(proofs);
+        } else {
+            let verify_t0 = Instant::now();
+            low.attach_verified_proofs_with_unsafe_hazard(proofs, unsafe_hazard)?;
+            verify_us = verify_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        }
     }
 
-    Ok(stats)
+    Ok((stats, analysis_us, verify_us))
 }
 
 /// Static Guardrail A (`Borrowed`/unowned receiver) & Guardrail B (`Fresh`/`UniqueOwned`

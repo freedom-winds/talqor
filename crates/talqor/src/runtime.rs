@@ -141,6 +141,8 @@ static RT_GC_BUDGET_OBJECTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(test))]
 static RT_GC_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(test))]
+static RT_SSCC_TOTAL_ALLOC_BACKSTOP_BYTES: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(test))]
 static RT_SSCC_CASCADE_MODE: AtomicI64 = AtomicI64::new(SSCC_CASCADE_DIRTY_SEED);
 #[cfg(not(test))]
 static RT_SSCC_UNSAFE_HAZARD: AtomicI64 = AtomicI64::new(SSCC_UNSAFE_HAZARD_NONE);
@@ -179,6 +181,7 @@ std::thread_local! {
     static TEST_RT_SSCC_MINOR_BACKOFF: Cell<bool> = const { Cell::new(false) };
     static TEST_RT_GC_BUDGET_OBJECTS: Cell<u64> = const { Cell::new(0) };
     static TEST_RT_GC_BUDGET_BYTES: Cell<u64> = const { Cell::new(0) };
+    static TEST_RT_SSCC_TOTAL_ALLOC_BACKSTOP_BYTES: Cell<u64> = const { Cell::new(0) };
     static TEST_RT_SSCC_CASCADE_MODE: Cell<i64> = const { Cell::new(SSCC_CASCADE_DIRTY_SEED) };
     static TEST_RT_SSCC_UNSAFE_HAZARD: Cell<i64> = const { Cell::new(SSCC_UNSAFE_HAZARD_NONE) };
     static TEST_RT_PAUSE_LOG_ENABLED: Cell<bool> = const { Cell::new(false) };
@@ -590,6 +593,70 @@ pub fn runtime_gc_budget_bytes() -> u64 {
 }
 
 #[inline(always)]
+pub fn runtime_sscc_total_alloc_backstop_bytes() -> u64 {
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_TOTAL_ALLOC_BACKSTOP_BYTES.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        RT_SSCC_TOTAL_ALLOC_BACKSTOP_BYTES.load(Ordering::Relaxed)
+    }
+}
+
+/// Parse a non-negative byte size specification with optional binary/decimal unit suffix
+/// (`B`, `K`/`KiB`, `M`/`MiB`, `G`/`GiB`, `KB`, `MB`, `GB`, case-insensitive).
+pub fn parse_byte_size_spec(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, mult): (&str, u64) = if let Some(p) = lower.strip_suffix("gib") {
+        (p, 1024 * 1024 * 1024)
+    } else if let Some(p) = lower.strip_suffix("mib") {
+        (p, 1024 * 1024)
+    } else if let Some(p) = lower.strip_suffix("kib") {
+        (p, 1024)
+    } else if let Some(p) = lower.strip_suffix("gb") {
+        (p, 1_000_000_000)
+    } else if let Some(p) = lower.strip_suffix("mb") {
+        (p, 1_000_000)
+    } else if let Some(p) = lower.strip_suffix("kb") {
+        (p, 1_000)
+    } else if let Some(p) = lower.strip_suffix('g') {
+        (p, 1024 * 1024 * 1024)
+    } else if let Some(p) = lower.strip_suffix('m') {
+        (p, 1024 * 1024)
+    } else if let Some(p) = lower.strip_suffix('k') {
+        (p, 1024)
+    } else if let Some(p) = lower.strip_suffix('b') {
+        (p, 1)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let num = num_str.trim().parse::<u64>().ok()?;
+    num.checked_mul(mult)
+}
+
+/// Stage Fix-7B additive C ABI setter for the orthogonal SSCC total-allocated-bytes
+/// backstop (`--sscc-total-alloc-backstop=<bytes>` / `TALQOR_SSCC_TOTAL_ALLOC_BACKSTOP_BYTES`).
+/// `0` disables the backstop (default; zero TLS overhead on allocation paths).
+#[no_mangle]
+pub extern "C" fn talqor_rt_configure_sscc_total_alloc_backstop(backstop_bytes: i64) {
+    let bytes = backstop_bytes.max(0) as u64;
+    #[cfg(not(test))]
+    {
+        RT_SSCC_TOTAL_ALLOC_BACKSTOP_BYTES.store(bytes, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    {
+        TEST_RT_SSCC_TOTAL_ALLOC_BACKSTOP_BYTES.with(|c| c.set(bytes));
+    }
+    let _ = SSCC_TOTAL_ALLOC_BYTES_SINCE_GC.try_with(|c| c.set(0));
+}
+
+#[inline(always)]
 pub fn runtime_sscc_cascade_mode() -> i64 {
     #[cfg(test)]
     {
@@ -874,6 +941,22 @@ pub fn sscc_ext_apply_env_overrides() {
         budget_bytes.min(i64::MAX as u64) as i64,
         cascade_mode,
     );
+    let env_backstop = std::env::var("TALQOR_SSCC_TOTAL_ALLOC_BACKSTOP_BYTES")
+        .ok()
+        .or_else(|| std::env::var("TALQOR_SSCC_TOTAL_ALLOC_BACKSTOP").ok());
+    if let Some(val) = env_backstop {
+        match parse_byte_size_spec(&val) {
+            Some(v) => {
+                talqor_rt_configure_sscc_total_alloc_backstop(v.min(i64::MAX as u64) as i64);
+            }
+            None => {
+                eprintln!(
+                    "warning: ignoring invalid TALQOR_SSCC_TOTAL_ALLOC_BACKSTOP_BYTES='{}' (expected non-negative byte count or KiB/MiB/GiB suffix)",
+                    val.trim()
+                );
+            }
+        }
+    }
     gc_round_log_configure_from_env();
     fix5a_configure_diagnostics_from_env();
 }
@@ -1851,6 +1934,8 @@ pub fn runtime_counters_reset() {
     let _ = TOTAL_CYCLE_CAPABLE_ALLOCS.try_with(|c| c.set(0));
     let _ = BUDGET_CYCLE_ALLOCS_SINCE_GC.try_with(|c| c.set(0));
     let _ = BUDGET_CYCLE_BYTES_SINCE_GC.try_with(|c| c.set(0));
+    let _ = SSCC_TOTAL_ALLOC_BYTES_SINCE_GC.try_with(|c| c.set(0));
+    let _ = CUMULATIVE_TOTAL_ALLOC_BYTES.try_with(|c| c.set(0));
     let cur_live = LIVE_CYCLE_CAPABLE_OBJECTS.try_with(Cell::get).unwrap_or(0);
     ALLOCATION_COUNT.store(0, Ordering::Relaxed);
     ALLOCATION_BYTES.store(0, Ordering::Relaxed);
@@ -2727,43 +2812,119 @@ fn note_arc_deallocation() {
     counter_inc(&ARC_DEALLOCATIONS);
 }
 
+/// Unconditional fast-path total-allocated-bytes backstop hook (compiled in even
+/// without `feature = "runtime-counters"`). Executes a single relaxed atomic load
+/// with zero TLS traffic when `--sscc-total-alloc-backstop=0`.
+///
+/// Latch-only: NEVER runs GC directly (callers flush via `maybe_flush_backstop_gc()`
+/// strictly at safe points with initialized headers and zero active `&mut` borrows).
+#[inline(always)]
+pub(crate) fn note_sscc_total_alloc_bytes(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    #[cfg(any(feature = "runtime-counters", test))]
+    if gc_round_log_enabled() {
+        let _ = CUMULATIVE_TOTAL_ALLOC_BYTES
+            .try_with(|c| c.set(c.get().saturating_add(bytes as u64)));
+    }
+    let limit = runtime_sscc_total_alloc_backstop_bytes();
+    if limit != 0 {
+        note_sscc_total_alloc_bytes_slow(bytes as u64, limit);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn note_sscc_total_alloc_bytes_slow(bytes: u64, limit: u64) {
+    if !is_sscc_family_mode(runtime_cycle_collector_mode())
+        || IN_GC.try_with(Cell::get).unwrap_or(true)
+    {
+        return;
+    }
+    let w_nonempty = SSCC_STATE
+        .try_with(|s| s.borrow().total_len() > 0)
+        .unwrap_or(false);
+    if !w_nonempty {
+        let _ = SSCC_TOTAL_ALLOC_BYTES_SINCE_GC.try_with(|c| c.set(0));
+        return;
+    }
+    let hit = SSCC_TOTAL_ALLOC_BYTES_SINCE_GC
+        .try_with(|c| {
+            let next = c.get().saturating_add(bytes);
+            c.set(next);
+            next >= limit
+        })
+        .unwrap_or(false);
+    if hit {
+        let _ = SSCC_TOTAL_ALLOC_BYTES_SINCE_GC.try_with(|c| c.set(0));
+        record_pending_gc(PendingGcKind::Major);
+    }
+}
+
+/// Flush a backstop-latched pending `MajorGC` strictly at an outermost safe point
+/// (`GC_DEFER_DEPTH == 0 && ARC_RELEASE_DEPTH == 0 && !IN_GC`, zero `&mut` borrows).
+/// Zero TLS cost when `--sscc-total-alloc-backstop=0`.
+#[inline(always)]
+pub(crate) fn maybe_flush_backstop_gc() {
+    if runtime_sscc_total_alloc_backstop_bytes() != 0 {
+        let _ = flush_pending_gc();
+    }
+}
+
+pub fn runtime_sscc_total_alloc_bytes_since_gc() -> u64 {
+    SSCC_TOTAL_ALLOC_BYTES_SINCE_GC
+        .try_with(Cell::get)
+        .unwrap_or(0)
+}
+
+pub fn runtime_cumulative_total_alloc_bytes() -> u64 {
+    CUMULATIVE_TOTAL_ALLOC_BYTES
+        .try_with(Cell::get)
+        .unwrap_or(0)
+}
+
+pub fn runtime_has_pending_gc() -> bool {
+    has_pending_gc()
+}
+
+/// Execute `f` inside a no-flush `GcStoreDeferGuard` (identical to the `mu_4..mu_5`
+/// split-store window). Used by integration tests verifying deferred backstop latching.
+pub fn with_gc_store_defer_no_flush<F: FnOnce() -> R, R>(f: F) -> R {
+    let _defer = GcStoreDeferGuard::enter(false);
+    f()
+}
+
 #[inline(always)]
 fn note_allocation(bytes: usize) {
+    note_sscc_total_alloc_bytes(bytes);
     #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
         ALLOCATION_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
     }
-    #[cfg(not(any(feature = "runtime-counters", test)))]
-    {
-        let _ = bytes;
-    }
 }
 
 #[inline(always)]
 fn note_string_allocation(bytes: usize) {
+    note_sscc_total_alloc_bytes(size_of::<TalqorString>() + bytes);
     #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         STRING_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        note_allocation(size_of::<String>() + bytes);
-    }
-    #[cfg(not(any(feature = "runtime-counters", test)))]
-    {
-        let _ = bytes;
+        ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
+        ALLOCATION_BYTES.fetch_add((size_of::<String>() + bytes) as u64, Ordering::Relaxed);
     }
 }
 
 #[inline(always)]
 fn note_task_allocation(bytes: usize) {
+    note_sscc_total_alloc_bytes(bytes);
     #[cfg(any(feature = "runtime-counters", test))]
     if runtime_counters_enabled() {
         TASK_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         TASK_ALLOCATION_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
-        note_allocation(bytes);
-    }
-    #[cfg(not(any(feature = "runtime-counters", test)))]
-    {
-        let _ = bytes;
+        ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
+        ALLOCATION_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 }
 
@@ -2810,13 +2971,19 @@ pub const TASK_PENDING: i64 = 0;
 pub const TASK_READY: i64 = 1;
 pub const TASK_ERROR: i64 = 2;
 
-fn string_ptr(text: impl Into<String>) -> i64 {
+fn string_ptr_no_flush(text: impl Into<String>) -> i64 {
     let text = text.into();
     note_string_allocation(text.len());
     Box::into_raw(Box::new(TalqorString {
         value: text,
         ref_count: 1,
     })) as i64
+}
+
+fn string_ptr(text: impl Into<String>) -> i64 {
+    let raw = string_ptr_no_flush(text);
+    maybe_flush_backstop_gc();
+    raw
 }
 
 #[inline]
@@ -2833,7 +3000,7 @@ fn clone_string(ptr: i64) -> String {
 }
 
 fn raise_runtime_error(message: impl Into<String>) {
-    let msg_ptr = string_ptr(message.into());
+    let msg_ptr = string_ptr_no_flush(message.into());
     talqor_raise(msg_ptr);
     talqor_arc_release(TAG_STRING, msg_ptr);
 }
@@ -3176,6 +3343,8 @@ pub extern "C" fn talqor_obj_alloc_meta(meta_ptr: i64) -> i64 {
     }
     if (meta.flags & (META_MAY_CYCLE | META_HAS_DYNAMIC_TAGS)) != 0 {
         note_cycle_capable_alloc(TAG_OBJECT, raw as usize, layout.size());
+    } else {
+        maybe_flush_backstop_gc();
     }
     raw as i64
 }
@@ -4082,6 +4251,8 @@ fn alloc_talqor_list(
     register_live_list(ptr as i64);
     if !is_acyclic {
         note_cycle_capable_alloc(TAG_LIST, ptr as usize, alloc_bytes);
+    } else {
+        maybe_flush_backstop_gc();
     }
     ptr
 }
@@ -4177,6 +4348,7 @@ unsafe fn talqor_list_reallocate_buffer(
 
     debug_assert!(new_cap >= len && new_cap > 0);
     let new_layout = list_buf_layout(new_cap, new_has_tags);
+    note_sscc_total_alloc_bytes(new_layout.size());
     let (new_raw, new_buf_slab) = list_block_alloc(new_layout, false);
     let new_data_ptr = new_raw as *mut i64;
 
@@ -4341,30 +4513,35 @@ pub extern "C" fn talqor_list_push(ptr: i64, tag: i64, data: i64) {
         raise_runtime_error("append expects a list");
         return;
     }
-    let list = unsafe { &mut *(ptr as *mut TalqorList) };
-    if list.is_static_typed() {
-        raise_runtime_error("cannot dynamically mutate a statically typed list");
-        return;
-    }
-    let val = if tag == TAG_BOOL {
-        i64::from(data != 0)
-    } else {
-        data
-    };
-    if val != 0 && is_arc_tag(tag) {
-        talqor_arc_retain(tag, val);
-    }
-    let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize);
-    let next_len = len.checked_add(1).expect("list len overflow");
-    talqor_list_prepare_tag_write(list, tag, val, next_len);
-    talqor_list_ensure_capacity(list, next_len);
-    unsafe {
-        *list.data_ptr.add(len) = val;
-        if list.has_tags() {
-            list_write_tag(list, len, tag);
+    {
+        let list = unsafe { &mut *(ptr as *mut TalqorList) };
+        if list.is_static_typed() {
+            raise_runtime_error("cannot dynamically mutate a statically typed list");
+            return;
         }
+        let val = if tag == TAG_BOOL {
+            i64::from(data != 0)
+        } else {
+            data
+        };
+        if val != 0 && is_arc_tag(tag) {
+            talqor_arc_retain(tag, val);
+        }
+        let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize);
+        let next_len = len.checked_add(1).expect("list len overflow");
+        talqor_list_prepare_tag_write(list, tag, val, next_len);
+        talqor_list_ensure_capacity(list, next_len);
+        unsafe {
+            *list.data_ptr.add(len) = val;
+            if list.has_tags() {
+                list_write_tag(list, len, tag);
+            }
+        }
+        list.len = next_len as i64;
     }
-    list.len = next_len as i64;
+    if !is_sscc_family_mode(runtime_cycle_collector_mode()) || !is_cycle_capable_elem_tag(tag) {
+        maybe_flush_backstop_gc();
+    }
 }
 
 #[no_mangle]
@@ -4631,22 +4808,25 @@ pub extern "C" fn talqor_typed_list_push_i64(ptr: i64, val: i64) {
     if ptr == 0 {
         return;
     }
-    let list = unsafe { &mut *(ptr as *mut TalqorList) };
-    let norm_val = if list.elem_tag == TAG_BOOL {
-        i64::from(val != 0)
-    } else {
-        val
-    };
-    let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize);
-    let next_len = len.checked_add(1).expect("list len overflow");
-    talqor_list_ensure_capacity(list, next_len);
-    unsafe {
-        *list.data_ptr.add(len) = norm_val;
-        if list.has_tags() {
-            list_write_tag(list, len, TAG_INT);
+    {
+        let list = unsafe { &mut *(ptr as *mut TalqorList) };
+        let norm_val = if list.elem_tag == TAG_BOOL {
+            i64::from(val != 0)
+        } else {
+            val
+        };
+        let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize);
+        let next_len = len.checked_add(1).expect("list len overflow");
+        talqor_list_ensure_capacity(list, next_len);
+        unsafe {
+            *list.data_ptr.add(len) = norm_val;
+            if list.has_tags() {
+                list_write_tag(list, len, TAG_INT);
+            }
         }
+        list.len = next_len as i64;
     }
-    list.len = next_len as i64;
+    maybe_flush_backstop_gc();
 }
 
 #[no_mangle]
@@ -4654,18 +4834,21 @@ pub extern "C" fn talqor_typed_list_push_f64(ptr: i64, val: f64) {
     if ptr == 0 {
         return;
     }
-    let list = unsafe { &mut *(ptr as *mut TalqorList) };
-    let bits = val.to_bits() as i64;
-    let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize);
-    let next_len = len.checked_add(1).expect("list len overflow");
-    talqor_list_ensure_capacity(list, next_len);
-    unsafe {
-        *list.data_ptr.add(len) = bits;
-        if list.has_tags() {
-            list_write_tag(list, len, TAG_FLOAT);
+    {
+        let list = unsafe { &mut *(ptr as *mut TalqorList) };
+        let bits = val.to_bits() as i64;
+        let len = (list.len.max(0) as usize).min(list.cap.max(0) as usize);
+        let next_len = len.checked_add(1).expect("list len overflow");
+        talqor_list_ensure_capacity(list, next_len);
+        unsafe {
+            *list.data_ptr.add(len) = bits;
+            if list.has_tags() {
+                list_write_tag(list, len, TAG_FLOAT);
+            }
         }
+        list.len = next_len as i64;
     }
-    list.len = next_len as i64;
+    maybe_flush_backstop_gc();
 }
 
 #[no_mangle]
@@ -5402,9 +5585,33 @@ pub extern "C" fn talqor_dict_set(ptr: i64, key_ptr: i64, tag: i64, data: i64) {
             dict.value_data[pos] = data;
             Some((was_compressed, old_tag, old_data))
         } else {
+            let key_bytes = key.capacity();
+            let old_keys_cap = dict.keys.capacity();
+            let old_tags_cap = dict.value_tags.capacity();
+            let old_data_cap = dict.value_data.capacity();
             dict.keys.push(key);
             dict.value_tags.push(tag);
             dict.value_data.push(data);
+            let grown_bytes = key_bytes
+                .saturating_add(
+                    dict.keys
+                        .capacity()
+                        .saturating_sub(old_keys_cap)
+                        .saturating_mul(size_of::<String>()),
+                )
+                .saturating_add(
+                    dict.value_tags
+                        .capacity()
+                        .saturating_sub(old_tags_cap)
+                        .saturating_mul(size_of::<i64>()),
+                )
+                .saturating_add(
+                    dict.value_data
+                        .capacity()
+                        .saturating_sub(old_data_cap)
+                        .saturating_mul(size_of::<i64>()),
+                );
+            note_sscc_total_alloc_bytes(grown_bytes);
             None
         }
     };
@@ -5507,22 +5714,28 @@ fn talqor_vec_from_elements(elements: Vec<f64>) -> i64 {
     note_allocation(size_of::<TalqorVector>() + elements.capacity() * size_of::<f64>());
     let len = elements.len() as i64;
     let data_ptr = elements.as_ptr();
-    Box::into_raw(Box::new(TalqorVector {
+    let raw = Box::into_raw(Box::new(TalqorVector {
         ref_count: 1,
         len,
         data_ptr,
         elements,
-    })) as i64
+    })) as i64;
+    maybe_flush_backstop_gc();
+    raw
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_vec_new() -> i64 {
-    Box::into_raw(talqor_vec_box_with_capacity(0)) as i64
+    let raw = Box::into_raw(talqor_vec_box_with_capacity(0)) as i64;
+    maybe_flush_backstop_gc();
+    raw
 }
 
 #[no_mangle]
 pub extern "C" fn talqor_vec_with_capacity(capacity: i64) -> i64 {
-    Box::into_raw(talqor_vec_box_with_capacity(capacity.max(0) as usize)) as i64
+    let raw = Box::into_raw(talqor_vec_box_with_capacity(capacity.max(0) as usize)) as i64;
+    maybe_flush_backstop_gc();
+    raw
 }
 
 #[no_mangle]
@@ -5530,9 +5743,17 @@ pub extern "C" fn talqor_vec_push(ptr: i64, val: f64) {
     if ptr == 0 {
         return;
     }
-    let v = unsafe { &mut *(ptr as *mut TalqorVector) };
-    v.elements.push(val);
-    talqor_vec_sync_header(v);
+    {
+        let v = unsafe { &mut *(ptr as *mut TalqorVector) };
+        let old_cap = v.elements.capacity();
+        v.elements.push(val);
+        let new_cap = v.elements.capacity();
+        talqor_vec_sync_header(v);
+        if new_cap > old_cap {
+            note_sscc_total_alloc_bytes((new_cap - old_cap) * size_of::<f64>());
+        }
+    }
+    maybe_flush_backstop_gc();
 }
 
 #[no_mangle]
@@ -6236,10 +6457,12 @@ pub extern "C" fn talqor_str_lit_immortal(ptr: *const u8, len: i64) -> i64 {
     let text =
         unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize)) };
     note_string_allocation(text.len());
-    Box::into_raw(Box::new(TalqorString {
+    let raw = Box::into_raw(Box::new(TalqorString {
         value: text.to_string(),
         ref_count: IMMORTAL_STRING_REFCOUNT,
-    })) as i64
+    })) as i64;
+    maybe_flush_backstop_gc();
+    raw
 }
 
 #[no_mangle]
@@ -6709,10 +6932,12 @@ pub extern "C" fn talqor_intrinsic_string_builder_new(capacity: i64) -> i64 {
     let mut value = String::new();
     value.reserve(cap);
     note_string_allocation(cap);
-    Box::into_raw(Box::new(TalqorString {
+    let raw = Box::into_raw(Box::new(TalqorString {
         value,
         ref_count: 1,
-    })) as i64
+    })) as i64;
+    maybe_flush_backstop_gc();
+    raw
 }
 
 #[cfg(any(feature = "runtime-counters", test))]
@@ -6725,6 +6950,9 @@ fn note_builder_growth(before_capacity: usize, after_capacity: usize) {
 
 #[inline(always)]
 fn note_builder_append(before_capacity: usize, after_capacity: usize, appended_bytes: usize) {
+    if after_capacity > before_capacity {
+        note_sscc_total_alloc_bytes(after_capacity - before_capacity);
+    }
     #[cfg(any(feature = "runtime-counters", test))]
     {
         note_builder_growth(before_capacity, after_capacity);
@@ -6733,7 +6961,7 @@ fn note_builder_append(before_capacity: usize, after_capacity: usize, appended_b
     }
     #[cfg(not(any(feature = "runtime-counters", test)))]
     {
-        let _ = (before_capacity, after_capacity, appended_bytes);
+        let _ = appended_bytes;
     }
 }
 
@@ -6765,12 +6993,15 @@ pub extern "C" fn talqor_intrinsic_string_builder_append_literal(
         return builder;
     }
     let builder = mutable_builder(builder);
-    let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) };
-    let builder_ref = unsafe { &mut *(builder as *mut String) };
-    let before_capacity = builder_ref.capacity();
-    builder_ref.push_str(text);
-    counter_inc(&STATIC_STRING_VIEW_HITS);
-    note_builder_append(before_capacity, builder_ref.capacity(), len);
+    {
+        let text = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) };
+        let builder_ref = unsafe { &mut *(builder as *mut String) };
+        let before_capacity = builder_ref.capacity();
+        builder_ref.push_str(text);
+        counter_inc(&STATIC_STRING_VIEW_HITS);
+        note_builder_append(before_capacity, builder_ref.capacity(), len);
+    }
+    maybe_flush_backstop_gc();
     builder
 }
 
@@ -6781,11 +7012,14 @@ pub extern "C" fn talqor_intrinsic_string_builder_append_value(builder: i64, val
         return builder;
     }
     let builder = mutable_builder(builder);
-    let value_ref = unsafe { &*(value as *const String) };
-    let builder_ref = unsafe { &mut *(builder as *mut String) };
-    let before_capacity = builder_ref.capacity();
-    builder_ref.push_str(value_ref);
-    note_builder_append(before_capacity, builder_ref.capacity(), value_ref.len());
+    {
+        let value_ref = unsafe { &*(value as *const String) };
+        let builder_ref = unsafe { &mut *(builder as *mut String) };
+        let before_capacity = builder_ref.capacity();
+        builder_ref.push_str(value_ref);
+        note_builder_append(before_capacity, builder_ref.capacity(), value_ref.len());
+    }
+    maybe_flush_backstop_gc();
     builder
 }
 
@@ -6797,10 +7031,13 @@ pub extern "C" fn talqor_intrinsic_string_builder_append_int(builder: i64, value
         return builder;
     }
     let builder = mutable_builder(builder);
-    let builder_ref = unsafe { &mut *(builder as *mut String) };
-    let before_capacity = builder_ref.capacity();
-    let appended = append_i64_decimal(builder_ref, value);
-    note_builder_append(before_capacity, builder_ref.capacity(), appended);
+    {
+        let builder_ref = unsafe { &mut *(builder as *mut String) };
+        let before_capacity = builder_ref.capacity();
+        let appended = append_i64_decimal(builder_ref, value);
+        note_builder_append(before_capacity, builder_ref.capacity(), appended);
+    }
+    maybe_flush_backstop_gc();
     builder
 }
 
@@ -6841,25 +7078,28 @@ pub extern "C" fn talqor_intrinsic_string_builder_append_decorated_int(
     let builder = mutable_builder(builder);
     let prefix_len = prefix_len.max(0) as usize;
     let suffix_len = suffix_len.max(0) as usize;
-    let builder_ref = unsafe { &mut *(builder as *mut String) };
-    let before_capacity = builder_ref.capacity();
-    let before_len = builder_ref.len();
-    if prefix_len != 0 && !prefix_ptr.is_null() {
-        let prefix = unsafe { std::slice::from_raw_parts(prefix_ptr, prefix_len) };
-        unsafe { builder_ref.as_mut_vec().extend_from_slice(prefix) };
-        counter_inc(&STATIC_STRING_VIEW_HITS);
+    {
+        let builder_ref = unsafe { &mut *(builder as *mut String) };
+        let before_capacity = builder_ref.capacity();
+        let before_len = builder_ref.len();
+        if prefix_len != 0 && !prefix_ptr.is_null() {
+            let prefix = unsafe { std::slice::from_raw_parts(prefix_ptr, prefix_len) };
+            unsafe { builder_ref.as_mut_vec().extend_from_slice(prefix) };
+            counter_inc(&STATIC_STRING_VIEW_HITS);
+        }
+        append_i64_decimal(builder_ref, value);
+        if suffix_len != 0 && !suffix_ptr.is_null() {
+            let suffix = unsafe { std::slice::from_raw_parts(suffix_ptr, suffix_len) };
+            unsafe { builder_ref.as_mut_vec().extend_from_slice(suffix) };
+            counter_inc(&STATIC_STRING_VIEW_HITS);
+        }
+        note_builder_append(
+            before_capacity,
+            builder_ref.capacity(),
+            builder_ref.len().saturating_sub(before_len),
+        );
     }
-    append_i64_decimal(builder_ref, value);
-    if suffix_len != 0 && !suffix_ptr.is_null() {
-        let suffix = unsafe { std::slice::from_raw_parts(suffix_ptr, suffix_len) };
-        unsafe { builder_ref.as_mut_vec().extend_from_slice(suffix) };
-        counter_inc(&STATIC_STRING_VIEW_HITS);
-    }
-    note_builder_append(
-        before_capacity,
-        builder_ref.capacity(),
-        builder_ref.len().saturating_sub(before_len),
-    );
+    maybe_flush_backstop_gc();
     builder
 }
 
@@ -6871,19 +7111,22 @@ pub extern "C" fn talqor_intrinsic_string_builder_append_float(builder: i64, val
         return builder;
     }
     let builder = mutable_builder(builder);
-    let builder_ref = unsafe { &mut *(builder as *mut String) };
-    let before_capacity = builder_ref.capacity();
-    let before_len = builder_ref.len();
-    if value.fract() == 0.0 && value.is_finite() {
-        let _ = write!(builder_ref, "{:.1}", value);
-    } else {
-        let _ = write!(builder_ref, "{}", value);
+    {
+        let builder_ref = unsafe { &mut *(builder as *mut String) };
+        let before_capacity = builder_ref.capacity();
+        let before_len = builder_ref.len();
+        if value.fract() == 0.0 && value.is_finite() {
+            let _ = write!(builder_ref, "{:.1}", value);
+        } else {
+            let _ = write!(builder_ref, "{}", value);
+        }
+        note_builder_append(
+            before_capacity,
+            builder_ref.capacity(),
+            builder_ref.len().saturating_sub(before_len),
+        );
     }
-    note_builder_append(
-        before_capacity,
-        builder_ref.capacity(),
-        builder_ref.len().saturating_sub(before_len),
-    );
+    maybe_flush_backstop_gc();
     builder
 }
 
@@ -6895,11 +7138,14 @@ pub extern "C" fn talqor_intrinsic_string_builder_append_bool(builder: i64, valu
         return builder;
     }
     let builder = mutable_builder(builder);
-    let text = if value != 0 { "true" } else { "false" };
-    let builder_ref = unsafe { &mut *(builder as *mut String) };
-    let before_capacity = builder_ref.capacity();
-    builder_ref.push_str(text);
-    note_builder_append(before_capacity, builder_ref.capacity(), text.len());
+    {
+        let text = if value != 0 { "true" } else { "false" };
+        let builder_ref = unsafe { &mut *(builder as *mut String) };
+        let before_capacity = builder_ref.capacity();
+        builder_ref.push_str(text);
+        note_builder_append(before_capacity, builder_ref.capacity(), text.len());
+    }
+    maybe_flush_backstop_gc();
     builder
 }
 
@@ -7242,6 +7488,8 @@ thread_local! {
     static TOTAL_CYCLE_CAPABLE_ALLOCS: Cell<u64> = const { Cell::new(0) };
     static BUDGET_CYCLE_ALLOCS_SINCE_GC: Cell<u64> = const { Cell::new(0) };
     static BUDGET_CYCLE_BYTES_SINCE_GC: Cell<u64> = const { Cell::new(0) };
+    static SSCC_TOTAL_ALLOC_BYTES_SINCE_GC: Cell<u64> = const { Cell::new(0) };
+    static CUMULATIVE_TOTAL_ALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
     static ADAPTIVE_PURPLE_THRESHOLD: Cell<usize> = const { Cell::new(GC_PURPLE_THRESHOLD) };
     static ARC_RELEASE_DEPTH: Cell<u32> = const { Cell::new(0) };
     // Phase 5A Axiom A1 deferred GC gate: forbids GC entry during any composite heap write
@@ -7581,10 +7829,13 @@ fn gc_round_log_emit(
                 next
             })
             .unwrap_or(0);
-        let mut line = String::with_capacity(288);
+        let total_alloc_bytes = CUMULATIVE_TOTAL_ALLOC_BYTES
+            .try_with(Cell::get)
+            .unwrap_or(0);
+        let mut line = String::with_capacity(320);
         let _ = write!(
             line,
-            "{{\"gc_seq\":{},\"kind\":\"{}\",\"trigger\":\"{}\",\"alloc_idx\":{},\"live_before\":{},\"s_new_before\":{},\"s_old_before\":{},\"s_new_after\":{},\"s_old_after\":{},\"nodes_visited\":{},\"edges_visited\":{},\"repeated_node_visits\":{},\"reclaimed_nodes\":{},\"reclaimed_bytes\":{},\"cascade_rounds\":{},\"pause_ns\":{},\"minor_threshold_after\":{}}}",
+            "{{\"gc_seq\":{},\"kind\":\"{}\",\"trigger\":\"{}\",\"alloc_idx\":{},\"live_before\":{},\"s_new_before\":{},\"s_old_before\":{},\"s_new_after\":{},\"s_old_after\":{},\"nodes_visited\":{},\"edges_visited\":{},\"repeated_node_visits\":{},\"reclaimed_nodes\":{},\"reclaimed_bytes\":{},\"cascade_rounds\":{},\"pause_ns\":{},\"minor_threshold_after\":{},\"total_alloc_bytes\":{}}}",
             seq,
             kind,
             trigger.as_str(),
@@ -7602,6 +7853,7 @@ fn gc_round_log_emit(
             outcome.cascade_rounds,
             pause_ns,
             minor_threshold_after,
+            total_alloc_bytes,
         );
         let _ = GC_ROUND_LOG_SINK.try_with(|s| {
             use std::io::Write as _;
@@ -9747,11 +9999,18 @@ fn remove_purple_key(key: (i64, usize)) {
 #[inline]
 fn remove_gc_root_key_on_drop(key: (i64, usize)) {
     if is_sscc_family_mode(runtime_cycle_collector_mode()) {
-        let removed = SSCC_STATE
-            .try_with(|s| s.borrow_mut().remove_any(key))
-            .unwrap_or(false);
+        let (removed, w_empty) = SSCC_STATE
+            .try_with(|s| {
+                let mut st = s.borrow_mut();
+                let rem = st.remove_any(key);
+                (rem, st.total_len() == 0)
+            })
+            .unwrap_or((false, false));
         if removed {
             counter_inc(&SSCC_WITNESS_UNBUFFERED_ON_ARC_FREE);
+            if w_empty {
+                let _ = SSCC_TOTAL_ALLOC_BYTES_SINCE_GC.try_with(|c| c.set(0));
+            }
         }
         if runtime_sscc_diag_cycles() {
             let _ = SSCC_DIAG.try_with(|d| d.borrow_mut().remove_witness(key));
@@ -11025,6 +11284,9 @@ fn run_sscc_collect_with_trigger(is_major: bool, trigger: GcTriggerKind) -> i64 
             p.set(PendingGcKind::None);
         }
     });
+    if is_major {
+        let _ = SSCC_TOTAL_ALLOC_BYTES_SINCE_GC.try_with(|c| c.set(0));
+    }
     let has_work = SSCC_STATE
         .try_with(|s| {
             let st = s.borrow();
@@ -12521,6 +12783,18 @@ pub extern "C" fn talqor_gc_collect() -> i64 {
         return run_sscc_collect_with_trigger(true, GcTriggerKind::Explicit);
     }
     run_br_collect_with_trigger(GcTriggerKind::Explicit)
+}
+
+/// Safe-point hook (`gc_collect_if_pending()`): flushes any latched `PendingGcKind`
+/// when `can_run_gc_now()` (`GC_DEFER_DEPTH == 0 && ARC_RELEASE_DEPTH == 0 && !IN_GC`).
+/// Returns `1` if a pending collection ran, else `0` (one TLS read on the fast path).
+#[no_mangle]
+pub extern "C" fn talqor_gc_collect_if_pending() -> i64 {
+    if !has_pending_gc() || !can_run_gc_now() {
+        return 0;
+    }
+    let _ = flush_pending_gc_slow();
+    1
 }
 
 /// Process-exit / shutdown final cleanup cycle collection entrypoint.

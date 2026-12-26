@@ -128,26 +128,38 @@ impl<M: Module> CraneliftCompiler<M> {
         mir: &MirModule,
         metadata: CodegenModuleMetadata<'_>,
     ) -> Result<(), String> {
-        let mut low_mod = crate::mir::low::prepare_low_module_with_hazards(
-            mir,
-            metadata.call_abis,
-            None,
-            crate::mir::low::LowPrepareOptions {
-                sscc_elision_mode: metadata.effective_sscc_elision_mode(),
-                collect_all_witness_sites: self.codegen_cfg.sscc_site_profile
-                    || self.codegen_cfg.sscc_hazard_shadow,
-                attach_bce_proofs: true,
-            },
-            crate::mir::low::LowPrepareHazardOptions {
-                sscc_unsafe_hazard: self.codegen_cfg.sscc_unsafe_hazard,
-                sscc_hazard_shadow: self.codegen_cfg.sscc_hazard_shadow,
-            },
-        )?;
+        let (mut low_mod, mut low_timings) =
+            crate::mir::low::prepare_low_module_with_hazards_and_timings(
+                mir,
+                metadata.call_abis,
+                None,
+                crate::mir::low::LowPrepareOptions {
+                    sscc_elision_mode: metadata.effective_sscc_elision_mode(),
+                    collect_all_witness_sites: self.codegen_cfg.sscc_site_profile
+                        || self.codegen_cfg.sscc_hazard_shadow,
+                    attach_bce_proofs: true,
+                },
+                crate::mir::low::LowPrepareHazardOptions {
+                    sscc_unsafe_hazard: self.codegen_cfg.sscc_unsafe_hazard,
+                    sscc_hazard_shadow: self.codegen_cfg.sscc_hazard_shadow,
+                },
+                self.codegen_cfg.skip_low_verifier,
+            )?;
         if self.codegen_cfg.br_live_root_filter && !self.codegen_cfg.cycle_collector.is_sscc_family()
         {
-            let _ =
-                crate::mir::low::apply_br_live_root_filter(&mut low_mod, metadata.call_abis)?;
+            let (_, br_us, br_verify_us) = crate::mir::low::apply_br_live_root_filter_with_options(
+                &mut low_mod,
+                metadata.call_abis,
+                self.codegen_cfg.skip_low_verifier,
+            )?;
+            low_timings.br_filter_us = low_timings.br_filter_us.saturating_add(br_us);
+            low_timings.low_verify_us = low_timings.low_verify_us.saturating_add(br_verify_us);
+            low_timings.total_us = low_timings
+                .total_us
+                .saturating_add(br_us)
+                .saturating_add(br_verify_us);
         }
+        crate::mir::low::record_codegen_low_prepare_timings(low_timings);
         if metadata.sscc_compile_stats.total() > 0 {
             low_mod.sscc_compile_stats = metadata.sscc_compile_stats;
         }
@@ -595,6 +607,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_obj_load_weak", &[I64, I64, I64], Some(I64)),
             ("talqor_obj_store_weak", &[I64, I64, I64, I64], None),
             ("talqor_gc_collect", &[], Some(I64)),
+            ("talqor_gc_collect_if_pending", &[], Some(I64)),
             ("talqor_sscc_oracle_bind", &[I64, I64], None),
             ("talqor_sscc_oracle_snapshot", &[I64], None),
             // --- Milestone 3A/3C runtime configuration, counters & SSCC hooks (ADR 0014) ---
@@ -603,6 +616,7 @@ impl<M: Module> CraneliftCompiler<M> {
             ("talqor_rt_configure_sscc_ext", &[I64, I64], None),
             ("talqor_rt_configure_sscc_schedule", &[I64, I64, I64], None),
             ("talqor_rt_configure_gc_budget", &[I64, I64, I64], None),
+            ("talqor_rt_configure_sscc_total_alloc_backstop", &[I64], None),
             ("talqor_rt_configure_sscc_hazard", &[I64], None),
             ("talqor_rt_apply_env_overrides", &[], None),
             ("talqor_rt_finalize", &[], None),
@@ -1543,6 +1557,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
         runtime::talqor_gc_collect as *const u8,
     );
     jit_builder.symbol(
+        "talqor_gc_collect_if_pending",
+        runtime::talqor_gc_collect_if_pending as *const u8,
+    );
+    jit_builder.symbol(
         "talqor_sscc_oracle_bind",
         runtime::talqor_sscc_oracle_bind as *const u8,
     );
@@ -1575,6 +1593,10 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "talqor_rt_configure_gc_budget",
         runtime::talqor_rt_configure_gc_budget as *const u8,
+    );
+    jit_builder.symbol(
+        "talqor_rt_configure_sscc_total_alloc_backstop",
+        runtime::talqor_rt_configure_sscc_total_alloc_backstop as *const u8,
     );
     jit_builder.symbol(
         "talqor_rt_apply_env_overrides",
@@ -6217,6 +6239,7 @@ fn exercise_all_typed_lists() -> int {
             ("talqor_obj_load_weak", &[I64, I64, I64], &[I64]),
             ("talqor_obj_store_weak", &[I64, I64, I64, I64], &[]),
             ("talqor_gc_collect", &[], &[I64]),
+            ("talqor_gc_collect_if_pending", &[], &[I64]),
         ];
 
         let mut aot = AotCompiler::new().unwrap();
