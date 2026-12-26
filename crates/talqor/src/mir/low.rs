@@ -5239,15 +5239,32 @@ impl<'a> LowVerifier<'a> {
                         };
                         Some(WriteKind::TaskSlot { task })
                     }
+                    _ if abi.convention == CallConvention::C
+                        || !name.starts_with("talqor_") =>
+                    {
+                        Some(WriteKind::MutatingCall {
+                            args,
+                            abi,
+                            unknown_callee: true,
+                        })
+                    }
                     _ => None,
                 },
                 LowCallee::Direct(_) => {
-                    let has_mutating_arg = (0..args.len()).any(|i| arg_may_mutate(abi, i));
-                    has_mutating_arg.then_some(WriteKind::MutatingCall {
-                        args,
-                        abi,
-                        unknown_callee: false,
-                    })
+                    if abi.convention == CallConvention::C {
+                        Some(WriteKind::MutatingCall {
+                            args,
+                            abi,
+                            unknown_callee: true,
+                        })
+                    } else {
+                        let has_mutating_arg = (0..args.len()).any(|i| arg_may_mutate(abi, i));
+                        has_mutating_arg.then_some(WriteKind::MutatingCall {
+                            args,
+                            abi,
+                            unknown_callee: false,
+                        })
+                    }
                 }
                 LowCallee::Virtual { .. } | LowCallee::Closure(_) => Some(WriteKind::MutatingCall {
                     args,
@@ -8676,7 +8693,10 @@ pub fn verify_low_module(module: &LowModule) -> Result<(), String> {
     for func in &module.functions {
         for block in &func.blocks {
             for (inst_idx, inst) in block.instructions.iter().enumerate() {
-                let LowOp::Call { callee, abi, .. } = &inst.op else {
+                let LowOp::Call {
+                    callee, args, abi, ..
+                } = &inst.op
+                else {
                     continue;
                 };
                 match callee {
@@ -8716,16 +8736,17 @@ pub fn verify_low_module(module: &LowModule) -> Result<(), String> {
                                 ));
                             }
                         } else if extern_names.contains(name.as_str())
-                            && (abi.returns_fresh
-                                || abi.return_ownership == ReturnOwnership::Fresh
-                                || abi.param_ownership.iter().any(|o| {
-                                    matches!(o, ParamOwnership::Move | ParamOwnership::MoveUnique)
-                                }))
+                            || abi.convention == CallConvention::C
                         {
-                            return Err(format!(
-                                "LowMIR verify '{}': extern call '{name}' at b{}:{inst_idx} cannot claim Fresh return or Move/MoveUnique parameter ownership",
-                                func.name, block.id
-                            ));
+                            verify_extern_call_abi(
+                                func,
+                                name,
+                                block.id,
+                                inst_idx,
+                                args,
+                                abi,
+                                extern_names.contains(name.as_str()),
+                            )?;
                         }
                     }
                     LowCallee::Virtual {
@@ -8780,9 +8801,81 @@ pub fn verify_low_module(module: &LowModule) -> Result<(), String> {
                             }
                         }
                     }
-                    LowCallee::Closure(_) | LowCallee::Runtime(_) => {}
+                    LowCallee::Runtime(name) => {
+                        if extern_names.contains(name.as_str())
+                            || abi.convention == CallConvention::C
+                        {
+                            verify_extern_call_abi(
+                                func,
+                                name,
+                                block.id,
+                                inst_idx,
+                                args,
+                                abi,
+                                extern_names.contains(name.as_str()),
+                            )?;
+                        }
+                    }
+                    LowCallee::Closure(_) => {}
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn verify_extern_call_abi(
+    func: &LowFunction,
+    callee_name: &str,
+    block_id: BlockId,
+    inst_idx: usize,
+    args: &[LowOperand],
+    abi: &CallAbi,
+    is_declared_extern: bool,
+) -> Result<(), String> {
+    let fn_name = &func.name;
+    if abi.returns_fresh
+        || abi.return_ownership == ReturnOwnership::Fresh
+        || abi
+            .param_ownership
+            .iter()
+            .any(|o| matches!(o, ParamOwnership::Move | ParamOwnership::MoveUnique))
+    {
+        return Err(format!(
+            "LowMIR verify '{fn_name}': extern call '{callee_name}' at b{block_id}:{inst_idx} cannot claim Fresh return or Move/MoveUnique parameter ownership"
+        ));
+    }
+    if matches!(abi.return_ownership, ReturnOwnership::Borrowed { .. }) {
+        return Err(format!(
+            "LowMIR verify '{fn_name}': extern call '{callee_name}' at b{block_id}:{inst_idx} cannot claim Borrowed return ownership"
+        ));
+    }
+    if is_declared_extern && abi.convention != CallConvention::C {
+        return Err(format!(
+            "LowMIR verify '{fn_name}': extern call '{callee_name}' at b{block_id}:{inst_idx} must use CallConvention::C"
+        ));
+    }
+    for (idx, ((ty, own), acc)) in abi
+        .params
+        .iter()
+        .zip(&abi.param_ownership)
+        .zip(&abi.argument_access)
+        .enumerate()
+    {
+        let arg_is_heap = args.get(idx).is_some_and(|arg| {
+            matches!(arg.ty, LowType::Pointer(_))
+                || matches!(arg.kind, LowOperandKind::Value(vid)
+                    if func
+                        .source_value_types
+                        .get(vid as usize)
+                        .is_some_and(|t| t.is_pointer() || *t == TyKind::Any))
+        });
+        if (arg_is_heap || matches!(ty, LowType::Pointer(_)) || *own == ParamOwnership::Borrowed)
+            && *acc != ArgumentAccess::Capture
+        {
+            return Err(format!(
+                "LowMIR verify '{fn_name}': extern call '{callee_name}' at b{block_id}:{inst_idx} requires ArgumentAccess::Capture for pointer/Any arguments"
+            ));
         }
     }
     Ok(())

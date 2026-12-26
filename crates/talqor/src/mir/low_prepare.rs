@@ -1293,26 +1293,52 @@ fn rewrite_extern_call_conventions(low: &mut LowFunction, extern_names: &HashSet
     if extern_names.is_empty() {
         return;
     }
+    let source_value_types = &low.source_value_types;
     for block in &mut low.blocks {
         for inst in &mut block.instructions {
+            let inst_ty = inst.ty;
             if let LowOp::Call {
-                callee: LowCallee::Direct(name),
+                callee: LowCallee::Direct(name) | LowCallee::Runtime(name),
+                args,
                 abi,
-                ..
             } = &mut inst.op
             {
                 if extern_names.contains(name.as_str()) {
                     abi.convention = CallConvention::C;
                     abi.returns_fresh = false;
+                    abi.field_writes = crate::mir::opt::FieldWriteSummary::TOP;
                     if matches!(
                         abi.return_ownership,
                         ReturnOwnership::Fresh | ReturnOwnership::Borrowed { .. }
-                    ) {
+                    ) || (abi.return_ownership == ReturnOwnership::None
+                        && matches!(
+                            inst_ty,
+                            LowType::Pointer(k) if k != LowPointerKind::StructSlot
+                        ))
+                    {
                         abi.return_ownership = ReturnOwnership::Owned;
                     }
-                    for own in &mut abi.param_ownership {
+                    for (idx, own) in abi.param_ownership.iter_mut().enumerate() {
                         if matches!(own, ParamOwnership::Move | ParamOwnership::MoveUnique) {
                             *own = ParamOwnership::Borrowed;
+                        }
+                        let arg_is_heap = args.get(idx).is_some_and(|arg| {
+                            matches!(arg.ty, LowType::Pointer(_))
+                                || matches!(arg.kind, LowOperandKind::Value(vid)
+                                    if source_value_types
+                                        .get(vid as usize)
+                                        .is_some_and(|t| t.is_pointer() || *t == TyKind::Any))
+                        });
+                        if arg_is_heap
+                            || matches!(abi.params.get(idx), Some(LowType::Pointer(_)))
+                            || *own == ParamOwnership::Borrowed
+                        {
+                            if *own == ParamOwnership::None {
+                                *own = ParamOwnership::Borrowed;
+                            }
+                            if let Some(acc) = abi.argument_access.get_mut(idx) {
+                                *acc = ArgumentAccess::Capture;
+                            }
                         }
                     }
                 }
